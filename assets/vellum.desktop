@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Vellum
+GenericName=Markdown Editor
+Comment=Fast, local, memory-safe Rust WYSIWYG Markdown editor
+Exec=vellum %f
+Icon=vellum
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/x-markdown;
+StartupNotify=true
+StartupWMClass=vellum
+Keywords=markdown;editor;wysiwyg;typora;notes;writing;
