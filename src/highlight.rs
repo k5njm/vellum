@@ -1,14 +1,31 @@
 use crate::theme::ThemePalette;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeCacheKey {
+    code_hash: u64,
+    code_len: usize,
+    lang_hash: u64,
+    is_dark: bool,
+    font_size_bits: u32,
+    wrap_width_bits: u32,
+}
+
+const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 128;
+
 pub struct CodeHighlighter {
     pub syntax_set: SyntaxSet,
     pub theme_set: ThemeSet,
+    cache: RefCell<HashMap<CodeCacheKey, LayoutJob>>,
 }
 
 impl CodeHighlighter {
@@ -16,6 +33,7 @@ impl CodeHighlighter {
         Self {
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
+            cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -35,6 +53,24 @@ impl CodeHighlighter {
         wrap_width: f32,
         palette: &ThemePalette,
     ) -> LayoutJob {
+        if code.is_empty() {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = wrap_width;
+            return job;
+        }
+
+        let key = CodeCacheKey {
+            code_hash: hash_str(code),
+            code_len: code.len(),
+            lang_hash: hash_str(lang.trim()),
+            is_dark: palette.is_dark,
+            font_size_bits: font_size.to_bits(),
+            wrap_width_bits: wrap_width.round().to_bits(),
+        };
+        if let Some(cached) = self.cache.borrow().get(&key) {
+            return cached.clone();
+        }
+
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
 
@@ -50,10 +86,6 @@ impl CodeHighlighter {
         let theme = &self.theme_set.themes[self.theme_name(palette.is_dark)];
         let mut h = HighlightLines::new(syntax, theme);
         let font_id = FontId::new(font_size, FontFamily::Monospace);
-
-        if code.is_empty() {
-            return job;
-        }
 
         for line in LinesWithEndings::from(code) {
             match h.highlight_line(line, &self.syntax_set) {
@@ -83,6 +115,12 @@ impl CodeHighlighter {
                 }
             }
         }
+
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, job.clone());
 
         job
     }
@@ -136,6 +174,12 @@ impl CodeHighlighter {
         }
         job
     }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 fn syntect_to_egui(style: Style) -> Color32 {

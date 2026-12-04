@@ -863,6 +863,17 @@ pub struct InlineSpan {
 
 pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
+    parse_inline_spans_inner(text, 0, &InlineStyle::default(), 0, &mut spans);
+    spans
+}
+
+fn parse_inline_spans_inner(
+    text: &str,
+    base_offset: usize,
+    base_style: &InlineStyle,
+    depth: u8,
+    spans: &mut Vec<InlineSpan>,
+) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -870,7 +881,7 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     let push_plain = |spans: &mut Vec<InlineSpan>, start: usize, end: usize| {
         if start < end {
             if let Some(last) = spans.last_mut() {
-                if last.style == InlineStyle::default() && last.end == start {
+                if last.style == *base_style && last.end == start {
                     last.end = end;
                     return;
                 }
@@ -878,13 +889,31 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             spans.push(InlineSpan {
                 start,
                 end,
-                style: InlineStyle::default(),
+                style: base_style.clone(),
+            });
+        }
+    };
+
+    let push_nested = |spans: &mut Vec<InlineSpan>,
+                       slice: &str,
+                       offset: usize,
+                       inner_style: InlineStyle| {
+        if slice.is_empty() {
+            return;
+        }
+        if depth < 4 {
+            parse_inline_spans_inner(slice, offset, &inner_style, depth + 1, spans);
+        } else {
+            spans.push(InlineSpan {
+                start: offset,
+                end: offset + slice.len(),
+                style: inner_style,
             });
         }
     };
 
     while i < len {
-        // 1. Inline code: `...`
+        // 1. Inline code: `...` (no nested markdown inside code spans)
         if bytes[i] == b'`' {
             let tick_start = i;
             let mut ticks = 0;
@@ -895,33 +924,29 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             if let Some(rel_end) = find_closing_ticks(&text[content_start..], ticks) {
                 let content_end = content_start + rel_end;
                 let close_end = content_end + ticks;
+                let mut syn = base_style.clone();
+                syn.code = true;
+                syn.is_syntax = true;
+                let mut content = base_style.clone();
+                content.code = true;
+                content.is_syntax = false;
+
                 spans.push(InlineSpan {
-                    start: tick_start,
-                    end: content_start,
-                    style: InlineStyle {
-                        code: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + tick_start,
+                    end: base_offset + content_start,
+                    style: syn.clone(),
                 });
                 if content_start < content_end {
                     spans.push(InlineSpan {
-                        start: content_start,
-                        end: content_end,
-                        style: InlineStyle {
-                            code: true,
-                            ..Default::default()
-                        },
+                        start: base_offset + content_start,
+                        end: base_offset + content_end,
+                        style: content,
                     });
                 }
                 spans.push(InlineSpan {
-                    start: content_end,
-                    end: close_end,
-                    style: InlineStyle {
-                        code: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + content_end,
+                    end: base_offset + close_end,
+                    style: syn,
                 });
                 i = close_end;
                 continue;
@@ -932,31 +957,22 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
         if bytes[i] == b'[' {
             if let Some((label_end, url_start, url_end)) = parse_link_at(text, i) {
                 let url = text[url_start..url_end].trim().to_string();
+                let mut syn = base_style.clone();
+                syn.is_syntax = true;
+                let mut inner = base_style.clone();
+                inner.link = Some(url);
+                inner.is_syntax = false;
+
                 spans.push(InlineSpan {
-                    start: i,
-                    end: i + 1,
-                    style: InlineStyle {
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + i,
+                    end: base_offset + i + 1,
+                    style: syn.clone(),
                 });
-                if i + 1 < label_end {
-                    spans.push(InlineSpan {
-                        start: i + 1,
-                        end: label_end,
-                        style: InlineStyle {
-                            link: Some(url),
-                            ..Default::default()
-                        },
-                    });
-                }
+                push_nested(spans, &text[i + 1..label_end], base_offset + i + 1, inner);
                 spans.push(InlineSpan {
-                    start: label_end,
-                    end: url_end + 1,
-                    style: InlineStyle {
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + label_end,
+                    end: base_offset + url_end + 1,
+                    style: syn,
                 });
                 i = url_end + 1;
                 continue;
@@ -968,34 +984,30 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             if let Some(rel_end) = find_closing_delim(&text[i + 3..], "***") {
                 let content_start = i + 3;
                 let content_end = content_start + rel_end;
+                let mut syn = base_style.clone();
+                syn.bold = true;
+                syn.italic = true;
+                syn.is_syntax = true;
+                let mut inner = base_style.clone();
+                inner.bold = true;
+                inner.italic = true;
+                inner.is_syntax = false;
+
                 spans.push(InlineSpan {
-                    start: i,
-                    end: content_start,
-                    style: InlineStyle {
-                        bold: true,
-                        italic: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + i,
+                    end: base_offset + content_start,
+                    style: syn.clone(),
                 });
+                push_nested(
+                    spans,
+                    &text[content_start..content_end],
+                    base_offset + content_start,
+                    inner,
+                );
                 spans.push(InlineSpan {
-                    start: content_start,
-                    end: content_end,
-                    style: InlineStyle {
-                        bold: true,
-                        italic: true,
-                        ..Default::default()
-                    },
-                });
-                spans.push(InlineSpan {
-                    start: content_end,
-                    end: content_end + 3,
-                    style: InlineStyle {
-                        bold: true,
-                        italic: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + content_end,
+                    end: base_offset + content_end + 3,
+                    style: syn,
                 });
                 i = content_end + 3;
                 continue;
@@ -1008,31 +1020,28 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             if let Some(rel_end) = find_closing_delim(&text[i + 2..], delim) {
                 let content_start = i + 2;
                 let content_end = content_start + rel_end;
+                let mut syn = base_style.clone();
+                syn.bold = true;
+                syn.is_syntax = true;
+                let mut inner = base_style.clone();
+                inner.bold = true;
+                inner.is_syntax = false;
+
                 spans.push(InlineSpan {
-                    start: i,
-                    end: content_start,
-                    style: InlineStyle {
-                        bold: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + i,
+                    end: base_offset + content_start,
+                    style: syn.clone(),
                 });
+                push_nested(
+                    spans,
+                    &text[content_start..content_end],
+                    base_offset + content_start,
+                    inner,
+                );
                 spans.push(InlineSpan {
-                    start: content_start,
-                    end: content_end,
-                    style: InlineStyle {
-                        bold: true,
-                        ..Default::default()
-                    },
-                });
-                spans.push(InlineSpan {
-                    start: content_end,
-                    end: content_end + 2,
-                    style: InlineStyle {
-                        bold: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + content_end,
+                    end: base_offset + content_end + 2,
+                    style: syn,
                 });
                 i = content_end + 2;
                 continue;
@@ -1044,31 +1053,28 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
             if let Some(rel_end) = find_closing_delim(&text[i + 2..], "~~") {
                 let content_start = i + 2;
                 let content_end = content_start + rel_end;
+                let mut syn = base_style.clone();
+                syn.strikethrough = true;
+                syn.is_syntax = true;
+                let mut inner = base_style.clone();
+                inner.strikethrough = true;
+                inner.is_syntax = false;
+
                 spans.push(InlineSpan {
-                    start: i,
-                    end: content_start,
-                    style: InlineStyle {
-                        strikethrough: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + i,
+                    end: base_offset + content_start,
+                    style: syn.clone(),
                 });
+                push_nested(
+                    spans,
+                    &text[content_start..content_end],
+                    base_offset + content_start,
+                    inner,
+                );
                 spans.push(InlineSpan {
-                    start: content_start,
-                    end: content_end,
-                    style: InlineStyle {
-                        strikethrough: true,
-                        ..Default::default()
-                    },
-                });
-                spans.push(InlineSpan {
-                    start: content_end,
-                    end: content_end + 2,
-                    style: InlineStyle {
-                        strikethrough: true,
-                        is_syntax: true,
-                        ..Default::default()
-                    },
+                    start: base_offset + content_end,
+                    end: base_offset + content_end + 2,
+                    style: syn,
                 });
                 i = content_end + 2;
                 continue;
@@ -1078,7 +1084,6 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
         // 6. Italic: *...* or _..._ (avoid breaking snake_case words)
         if bytes[i] == b'*' || (bytes[i] == b'_' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()))
         {
-            let delim = &text[i..i + 1];
             if let Some(rel_end) = find_closing_single(&text[i + 1..], bytes[i]) {
                 let content_start = i + 1;
                 let content_end = content_start + rel_end;
@@ -1087,32 +1092,28 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
                     || after >= len
                     || !bytes[after].is_ascii_alphanumeric();
                 if valid_underscore && content_start < content_end {
-                    let _ = delim;
+                    let mut syn = base_style.clone();
+                    syn.italic = true;
+                    syn.is_syntax = true;
+                    let mut inner = base_style.clone();
+                    inner.italic = true;
+                    inner.is_syntax = false;
+
                     spans.push(InlineSpan {
-                        start: i,
-                        end: content_start,
-                        style: InlineStyle {
-                            italic: true,
-                            is_syntax: true,
-                            ..Default::default()
-                        },
+                        start: base_offset + i,
+                        end: base_offset + content_start,
+                        style: syn.clone(),
                     });
+                    push_nested(
+                        spans,
+                        &text[content_start..content_end],
+                        base_offset + content_start,
+                        inner,
+                    );
                     spans.push(InlineSpan {
-                        start: content_start,
-                        end: content_end,
-                        style: InlineStyle {
-                            italic: true,
-                            ..Default::default()
-                        },
-                    });
-                    spans.push(InlineSpan {
-                        start: content_end,
-                        end: after,
-                        style: InlineStyle {
-                            italic: true,
-                            is_syntax: true,
-                            ..Default::default()
-                        },
+                        start: base_offset + content_end,
+                        end: base_offset + after,
+                        style: syn,
                     });
                     i = after;
                     continue;
@@ -1122,11 +1123,9 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
 
         // Advance one UTF-8 char as plain text
         let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-        push_plain(&mut spans, i, i + ch_len);
+        push_plain(spans, base_offset + i, base_offset + i + ch_len);
         i += ch_len;
     }
-
-    spans
 }
 
 pub fn strip_inline_syntax(text: &str) -> String {

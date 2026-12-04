@@ -190,6 +190,106 @@ pub fn is_markdown_file(path: &Path) -> bool {
     )
 }
 
+/// Encodes an absolute filesystem path into an RFC 8089 `file://` URI, percent-encoding
+/// non-URI-safe bytes (including spaces, `#`, `?`, `'`, `%`, and non-ASCII UTF-8).
+pub fn path_to_file_uri(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+
+    let mut out = String::from("file://");
+    for &b in bytes.iter() {
+        let is_unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Opens the user's default file manager at the directory containing `path`, selecting
+/// the file via `org.freedesktop.FileManager1.ShowItems` when available and falling back
+/// to opening the parent directory with `xdg-open`. Runs asynchronously on a detached thread.
+pub fn reveal_in_file_manager(path: &Path) {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::thread::spawn(move || {
+        use std::process::{Command, Stdio};
+
+        if target.exists() {
+            let uri = path_to_file_uri(&target);
+
+            // 1. Prefer busctl (passes URI as a raw argv item, zero string-quoting issues)
+            let busctl_ok = Command::new("busctl")
+                .args([
+                    "--user",
+                    "call",
+                    "org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1",
+                    "ShowItems",
+                    "ass",
+                    "1",
+                    &uri,
+                    "",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if busctl_ok {
+                return;
+            }
+
+            // 2. Fallback to gdbus (safe because `'` and `\` are percent-encoded in `uri`)
+            let gdbus_arg = format!("['{uri}']");
+            let gdbus_ok = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.FileManager1",
+                    "--object-path",
+                    "/org/freedesktop/FileManager1",
+                    "--method",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &gdbus_arg,
+                    "",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if gdbus_ok {
+                return;
+            }
+        }
+
+        // 3. Universal fallback: open the parent directory in the default file manager
+        let dir = if target.is_dir() {
+            target
+        } else {
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        let _ = Command::new("xdg-open")
+            .arg(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +307,17 @@ mod tests {
         let (read_back, _) = read_markdown_file(&file).unwrap();
         assert_eq!(read_back, "# Test\n\nSafe atomic write!\n");
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn path_to_file_uri_encodes_special_chars() {
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/nick/notes/my file #1's.md")),
+            "file:///home/nick/notes/my%20file%20%231%27s.md"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/nick/repos/nm1o/notes/local-llm-stack-on-omarchy.md")),
+            "file:///home/nick/repos/nm1o/notes/local-llm-stack-on-omarchy.md"
+        );
     }
 }

@@ -7,18 +7,33 @@ use crate::export::{export_html_file, export_pdf_file};
 use crate::highlight::CodeHighlighter;
 use crate::images::LocalImageCache;
 use crate::io::{
-    atomic_write, clear_recovery_backup, file_mtime, read_markdown_file, scan_workspace_tree,
-    write_recovery_backup, TreeEntry,
+    atomic_write, clear_recovery_backup, file_mtime, read_markdown_file, reveal_in_file_manager,
+    scan_workspace_tree, write_recovery_backup, TreeEntry,
 };
 use crate::markdown::{Block, BlockKind, Document, ListKind, TableAlign};
 use crate::theme::{configure_fonts, font_id, ThemeWatcher};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarTab};
 use egui::{
-    Align, CornerRadius, Frame, Key, Margin, Modifiers, RichText, ScrollArea, SidePanel, Stroke,
-    TextEdit, TopBottomPanel, Ui, Vec2, ViewportCommand,
+    Align, CornerRadius, CursorIcon, Event, Frame, Key, Margin, Modifiers, MouseWheelUnit,
+    RichText, ScrollArea, Sense, SidePanel, Stroke, TextEdit, TopBottomPanel, Ui, Vec2,
+    ViewportCommand,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Multiplier for `MouseWheelUnit::Point` (touchpad / precision scroll) events.
+/// Wayland/Hyprland (with Omarchy's default `touchpad.scroll_factor = 0.4`) delivers
+/// raw logical pixel deltas at 1:1 in egui without kinetic coasting, so amplifying
+/// touchpad deltas keeps scrolling brisk and responsive across long documents.
+const POINT_SCROLL_MULTIPLIER: f32 = 7.0;
+
+/// Points scrolled per discrete mouse-wheel line notch (egui default is 40.0).
+const LINE_SCROLL_SPEED: f32 = 200.0;
+
+/// Maximum per-event magnitude for `MouseWheelUnit::Point` chunks so egui treats
+/// touchpad deltas as immediate smooth input rather than queueing them in its
+/// 100ms exponential smoothing buffer (which triggers when `delta.length() >= 8.0`).
+const MAX_DIRECT_POINT_DELTA: f32 = 7.0;
 
 const WELCOME_DOC: &str = r#"# Welcome to Vellum
 
@@ -110,6 +125,7 @@ pub struct VellumApp {
     allow_close_now: bool,
 
     toast: Option<Toast>,
+    last_window_title: String,
     theme_watcher: ThemeWatcher,
     highlighter: CodeHighlighter,
     images: LocalImageCache,
@@ -118,6 +134,9 @@ pub struct VellumApp {
 impl VellumApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         configure_fonts(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| {
+            o.line_scroll_speed = LINE_SCROLL_SPEED;
+        });
         let theme_watcher = ThemeWatcher::new();
         theme_watcher.apply_to_ctx(&cc.egui_ctx);
 
@@ -155,6 +174,7 @@ impl VellumApp {
             allow_close_now: false,
 
             toast: None,
+            last_window_title: String::new(),
             theme_watcher,
             highlighter: CodeHighlighter::new(),
             images: LocalImageCache::default(),
@@ -779,6 +799,10 @@ impl VellumApp {
 }
 
 impl eframe::App for VellumApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        scale_raw_scroll_events(&mut raw_input.events);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_housekeeping(ctx);
 
@@ -792,12 +816,13 @@ impl eframe::App for VellumApp {
             return;
         }
 
-        // Update window title
+        // Update window title only when it changes (avoids per-frame Wayland IPC during scroll)
         let dirty_mark = if self.dirty { "● " } else { "" };
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
-            "{dirty_mark}{} — Vellum",
-            self.doc_title()
-        )));
+        let title = format!("{dirty_mark}{} — Vellum", self.doc_title());
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
 
         self.handle_global_shortcuts(ctx);
         let palette = self.theme_watcher.palette.clone();
@@ -1077,15 +1102,42 @@ impl eframe::App for VellumApp {
                         } else {
                             self.doc_title()
                         };
-                        ui.label(
-                            RichText::new(title_text)
-                                .size(13.0)
-                                .color(if self.dirty {
-                                    palette.yellow
-                                } else {
-                                    palette.fg_dim
-                                }),
-                        );
+                        let base_title_color = if self.dirty {
+                            palette.yellow
+                        } else {
+                            palette.fg_dim
+                        };
+                        if let Some(file_path) = self.current_file.clone() {
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(title_text)
+                                        .size(13.0)
+                                        .color(base_title_color),
+                                )
+                                .selectable(false)
+                                .sense(Sense::click()),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                let r = resp.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(r.left(), r.bottom()),
+                                        egui::pos2(r.right(), r.bottom()),
+                                    ],
+                                    Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.8)),
+                                );
+                            }
+                            let resp = resp.on_hover_text(format!(
+                                "Open in file manager\n{}",
+                                file_path.display()
+                            ));
+                            if resp.clicked() {
+                                reveal_in_file_manager(&file_path);
+                            }
+                        } else {
+                            ui.label(RichText::new(title_text).size(13.0).color(base_title_color));
+                        }
                     });
                 });
             });
@@ -1353,32 +1405,37 @@ impl eframe::App for VellumApp {
                             .show(ui, |ui| {
                                 Frame::NONE
                                     .inner_margin(Margin {
-                                        left: side_pad as i8,
-                                        right: side_pad as i8,
+                                        left: 0,
+                                        right: 0,
                                         top: 24,
                                         bottom: 80,
                                     })
                                     .show(ui, |ui| {
-                                        let p_clone = palette.clone();
-                                        let hl = &self.highlighter;
-                                        let mut layouter =
-                                            move |ui: &Ui, s: &str, wrap_width: f32| {
-                                                let job = hl.layout_markdown_source(
-                                                    s, 14.5, wrap_width, &p_clone,
-                                                );
-                                                ui.fonts(|f| f.layout_job(job))
-                                            };
-                                        let resp = ui.add(
-                                            TextEdit::multiline(&mut self.source_buffer)
-                                                .frame(false)
-                                                .code_editor()
-                                                .desired_width(col_w)
-                                                .desired_rows(36)
-                                                .layouter(&mut layouter),
-                                        );
-                                        if resp.changed() {
-                                            self.mark_dirty();
-                                        }
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.add_space(side_pad);
+                                            let p_clone = palette.clone();
+                                            let hl = &self.highlighter;
+                                            let mut layouter =
+                                                move |ui: &Ui, s: &str, wrap_width: f32| {
+                                                    let job = hl.layout_markdown_source(
+                                                        s, 14.5, wrap_width, &p_clone,
+                                                    );
+                                                    ui.fonts(|f| f.layout_job(job))
+                                                };
+                                            let resp = ui.add(
+                                                TextEdit::multiline(&mut self.source_buffer)
+                                                    .frame(false)
+                                                    .code_editor()
+                                                    .desired_width(col_w)
+                                                    .desired_rows(36)
+                                                    .layouter(&mut layouter),
+                                            );
+                                            if resp.changed() {
+                                                self.mark_dirty();
+                                            }
+                                            ui.add_space(side_pad);
+                                        });
                                     });
                             });
                     }
@@ -1509,6 +1566,116 @@ impl VellumApp {
                         });
                 });
             self.show_shortcuts = open;
+        }
+    }
+}
+
+/// Scales non-zoom `MouseWheelUnit::Point` (touchpad) events and splits large deltas
+/// into sub-8pt chunks so egui applies them immediately in the current frame without
+/// routing touchpad gestures through its laggy exponential mouse-wheel smoother.
+fn scale_raw_scroll_events(events: &mut Vec<Event>) {
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events.drain(..) {
+        match ev {
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta,
+                modifiers,
+            } if !(modifiers.ctrl || modifiers.mac_cmd || modifiers.command) => {
+                let scaled = delta * POINT_SCROLL_MULTIPLIER;
+                let len = scaled.length();
+                if len <= MAX_DIRECT_POINT_DELTA {
+                    out.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: scaled,
+                        modifiers,
+                    });
+                } else {
+                    let chunks = (len / MAX_DIRECT_POINT_DELTA).ceil().clamp(2.0, 256.0) as usize;
+                    let piece = scaled / chunks as f32;
+                    for _ in 0..chunks {
+                        out.push(Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: piece,
+                            modifiers,
+                        });
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    *events = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_scroll_events_are_scaled_and_kept_below_smoothing_threshold() {
+        let mut events = vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -10.0),
+            modifiers: Modifiers::NONE,
+        }];
+        scale_raw_scroll_events(&mut events);
+
+        // -10.0 * 7.0 = -70.0, split into chunks each < 8.0 so egui won't smooth-lag them
+        assert!(events.len() >= 10);
+        let mut total = Vec2::ZERO;
+        for ev in &events {
+            if let Event::MouseWheel { unit, delta, .. } = ev {
+                assert_eq!(*unit, MouseWheelUnit::Point);
+                assert!(
+                    delta.length() < 8.0,
+                    "chunk {} exceeds egui smoothing cutoff",
+                    delta.length()
+                );
+                total += *delta;
+            } else {
+                panic!("unexpected event: {ev:?}");
+            }
+        }
+        assert!((total.y - (-70.0)).abs() < 1e-4, "total.y = {}", total.y);
+    }
+
+    #[test]
+    fn zoom_and_line_scroll_events_are_not_altered_by_point_scaler() {
+        let mut events = vec![
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 5.0),
+                modifiers: Modifiers::CTRL,
+            },
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        scale_raw_scroll_events(&mut events);
+        assert_eq!(events.len(), 2);
+        match events[0] {
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta,
+                modifiers,
+            } => {
+                assert_eq!(delta, Vec2::new(0.0, 5.0));
+                assert!(modifiers.ctrl);
+            }
+            ref other => panic!("unexpected: {other:?}"),
+        }
+        match events[1] {
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta,
+                ..
+            } => {
+                assert_eq!(delta, Vec2::new(0.0, -1.0));
+            }
+            ref other => panic!("unexpected: {other:?}"),
         }
     }
 }

@@ -3,14 +3,14 @@ use crate::editor::inline::{first_link_url, layout_inline_editing, layout_inline
 use crate::highlight::CodeHighlighter;
 use crate::images::{ImageLoadState, LocalImageCache};
 use crate::markdown::{
-    try_enter_block_transform, try_typora_block_transform, Block, BlockKind, Document, ListKind,
-    TableAlign,
+    parse_inline_spans, try_enter_block_transform, try_typora_block_transform, Block, BlockKind,
+    Document, ListKind, TableAlign,
 };
 use crate::theme::{font_id, ThemePalette};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Modifiers, RichText, Sense,
-    Stroke, TextEdit, Ui, Vec2,
+    pos2, Align, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin, Modifiers,
+    Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
 };
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,8 @@ pub enum EditorAction {
 pub struct WysiwygState {
     pub active_block: Option<usize>,
     pub request_focus: Option<(usize, CursorPlacement)>,
+    pub active_table_cell: Option<(u64, usize, usize)>,
+    pub request_table_cell_focus: Option<(u64, usize, usize)>,
     pub scroll_to_block: Option<u64>,
     pub editing_image_block: Option<u64>,
     pub focus_mode: bool,
@@ -41,6 +43,8 @@ impl Default for WysiwygState {
         Self {
             active_block: Some(0),
             request_focus: None,
+            active_table_cell: None,
+            request_table_cell_focus: None,
             scroll_to_block: None,
             editing_image_block: None,
             focus_mode: false,
@@ -56,6 +60,10 @@ pub struct RenderResult {
 
 fn block_edit_id(block_id: u64) -> Id {
     Id::new(("vellum_block_edit", block_id))
+}
+
+fn table_cell_edit_id(block_id: u64, row: usize, col: usize) -> Id {
+    Id::new(("vellum_table_cell_edit", block_id, row, col))
 }
 
 fn heading_font_size(level: u8) -> f32 {
@@ -232,7 +240,7 @@ pub fn render_wysiwyg(
 
     // Centered Typora-like document column
     let avail_width = ui.available_width();
-    let max_col_width = 780.0_f32;
+    let max_col_width = 820.0_f32;
     let side_pad = ((avail_width - max_col_width) * 0.5).max(28.0);
     let col_width = (avail_width - side_pad * 2.0).max(260.0);
 
@@ -241,110 +249,142 @@ pub fn render_wysiwyg(
 
     Frame::NONE
         .inner_margin(Margin {
-            left: side_pad as i8,
-            right: side_pad as i8,
+            left: 0,
+            right: 0,
             top: 28,
             bottom: 80,
         })
         .show(ui, |ui| {
-            ui.set_width(col_width);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(side_pad);
+                ui.vertical(|ui| {
+                    ui.set_width(col_width);
 
-            let total_blocks = doc.blocks.len();
-            let mut idx = 0;
-            while idx < doc.blocks.len() {
-                let block_id = doc.blocks[idx].id;
-                let is_active = state.active_block == Some(idx);
-                let dim_for_focus = state.focus_mode && !is_active;
+                    let total_blocks = doc.blocks.len();
+                    let mut idx = 0;
+                    while idx < doc.blocks.len() {
+                        let block_id = doc.blocks[idx].id;
+                        let is_active = state.active_block == Some(idx);
+                        let dim_for_focus = state.focus_mode && !is_active;
 
-                // Vertical spacing between blocks
-                let top_space = match &doc.blocks[idx].kind {
-                    BlockKind::Heading { level: 1, .. } if idx > 0 => 22.0,
-                    BlockKind::Heading { level: 2, .. } if idx > 0 => 18.0,
-                    BlockKind::Heading { .. } if idx > 0 => 14.0,
-                    BlockKind::ListItem { .. } if idx > 0 => {
-                        if matches!(doc.blocks[idx - 1].kind, BlockKind::ListItem { .. }) {
-                            3.0
-                        } else {
-                            10.0
-                        }
-                    }
-                    BlockKind::ThematicBreak => 14.0,
-                    _ if idx > 0 => 10.0,
-                    _ => 0.0,
-                };
-                if top_space > 0.0 {
-                    ui.add_space(top_space);
-                }
-
-                let block_resp = ui.push_id(block_id, |ui| {
-                    let prev_snapshot = doc.clone();
-                    let block_changed = render_single_block(
-                        ui,
-                        &mut doc.blocks[idx],
-                        idx,
-                        is_active,
-                        dim_for_focus,
-                        col_width,
-                        state,
-                        highlighter,
-                        images,
-                        palette,
-                        base_dir,
-                        &mut actions,
-                        &mut deferred_delete,
-                        &mut deferred_insert_para_after,
-                    );
-
-                    if block_changed {
-                        history.push_typing(&prev_snapshot, Some(idx));
-                        modified = true;
-
-                        // Check live Typora auto-transforms when editing a Paragraph!
-                        if let BlockKind::Paragraph { text } = &doc.blocks[idx].kind {
-                            if let Some(transformed) = try_typora_block_transform(text) {
-                                let is_hr = matches!(transformed, BlockKind::ThematicBreak);
-                                history.push_structural(&prev_snapshot, Some(idx));
-                                doc.blocks[idx].kind = transformed;
-                                if is_hr {
-                                    deferred_insert_para_after = Some(idx);
+                        // Vertical spacing between blocks
+                        let top_space = match &doc.blocks[idx].kind {
+                            BlockKind::Heading { level: 1, .. } if idx > 0 => 22.0,
+                            BlockKind::Heading { level: 2, .. } if idx > 0 => 18.0,
+                            BlockKind::Heading { .. } if idx > 0 => 14.0,
+                            BlockKind::ListItem { .. } if idx > 0 => {
+                                if matches!(doc.blocks[idx - 1].kind, BlockKind::ListItem { .. }) {
+                                    3.0
                                 } else {
-                                    state.request_focus = Some((idx, CursorPlacement::End));
+                                    10.0
                                 }
                             }
+                            BlockKind::ThematicBreak => 14.0,
+                            _ if idx > 0 => 10.0,
+                            _ => 0.0,
+                        };
+                        if top_space > 0.0 {
+                            ui.add_space(top_space);
+                        }
+
+                        // Only clone the single block when it can actually mutate this frame;
+                        // avoids O(N^2) full-document cloning on every scroll frame.
+                        let may_mutate = is_active
+                            || matches!(
+                                doc.blocks[idx].kind,
+                                BlockKind::ListItem {
+                                    kind: ListKind::Task(_),
+                                    ..
+                                } | BlockKind::CodeBlock { .. }
+                                    | BlockKind::Image { .. }
+                            );
+                        let prev_block = if may_mutate {
+                            Some(doc.blocks[idx].clone())
+                        } else {
+                            None
+                        };
+
+                        let block_resp = ui.push_id(block_id, |ui| {
+                            let block_changed = render_single_block(
+                                ui,
+                                &mut doc.blocks[idx],
+                                idx,
+                                is_active,
+                                dim_for_focus,
+                                col_width,
+                                state,
+                                highlighter,
+                                images,
+                                palette,
+                                base_dir,
+                                &mut actions,
+                                &mut deferred_delete,
+                                &mut deferred_insert_para_after,
+                            );
+
+                            if block_changed {
+                                let prev_snapshot = if let Some(mut old_block) = prev_block {
+                                    std::mem::swap(&mut doc.blocks[idx], &mut old_block);
+                                    let snap = doc.clone();
+                                    std::mem::swap(&mut doc.blocks[idx], &mut old_block);
+                                    snap
+                                } else {
+                                    doc.clone()
+                                };
+                                history.push_typing(&prev_snapshot, Some(idx));
+                                modified = true;
+
+                                // Check live Typora auto-transforms when editing a Paragraph!
+                                if let BlockKind::Paragraph { text } = &doc.blocks[idx].kind {
+                                    if let Some(transformed) = try_typora_block_transform(text) {
+                                        let is_hr = matches!(transformed, BlockKind::ThematicBreak);
+                                        history.push_structural(&prev_snapshot, Some(idx));
+                                        doc.blocks[idx].kind = transformed;
+                                        if is_hr {
+                                            deferred_insert_para_after = Some(idx);
+                                        } else {
+                                            state.request_focus = Some((idx, CursorPlacement::End));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        if state.scroll_to_block == Some(block_id) {
+                            block_resp.response.scroll_to_me(Some(Align::TOP));
+                            state.scroll_to_block = None;
+                        }
+
+                        idx += 1;
+                    }
+
+                    let _ = total_blocks;
+
+                    // Clickable canvas tail below the last block (just like Typora!)
+                    ui.add_space(16.0);
+                    let tail_height = ui.available_height().max(160.0);
+                    let (tail_rect, tail_resp) =
+                        ui.allocate_exact_size(Vec2::new(col_width, tail_height), Sense::click());
+                    let _ = tail_rect;
+                    if tail_resp.clicked() {
+                        state.active_table_cell = None;
+                        let last_idx = doc.blocks.len() - 1;
+                        if matches!(doc.blocks[last_idx].kind, BlockKind::Paragraph { .. }) {
+                            state.active_block = Some(last_idx);
+                            state.request_focus = Some((last_idx, CursorPlacement::End));
+                        } else {
+                            history.push_structural(doc, state.active_block);
+                            doc.blocks.push(Block::paragraph(""));
+                            let new_idx = doc.blocks.len() - 1;
+                            state.active_block = Some(new_idx);
+                            state.request_focus = Some((new_idx, CursorPlacement::Start));
+                            modified = true;
                         }
                     }
                 });
-
-                if state.scroll_to_block == Some(block_id) {
-                    block_resp.response.scroll_to_me(Some(Align::TOP));
-                    state.scroll_to_block = None;
-                }
-
-                idx += 1;
-            }
-
-            let _ = total_blocks;
-
-            // Clickable canvas tail below the last block (just like Typora!)
-            ui.add_space(16.0);
-            let tail_height = ui.available_height().max(160.0);
-            let (tail_rect, tail_resp) =
-                ui.allocate_exact_size(Vec2::new(col_width, tail_height), Sense::click());
-            let _ = tail_rect;
-            if tail_resp.clicked() {
-                let last_idx = doc.blocks.len() - 1;
-                if matches!(doc.blocks[last_idx].kind, BlockKind::Paragraph { .. }) {
-                    state.active_block = Some(last_idx);
-                    state.request_focus = Some((last_idx, CursorPlacement::End));
-                } else {
-                    history.push_structural(doc, state.active_block);
-                    doc.blocks.push(Block::paragraph(""));
-                    let new_idx = doc.blocks.len() - 1;
-                    state.active_block = Some(new_idx);
-                    state.request_focus = Some((new_idx, CursorPlacement::Start));
-                    modified = true;
-                }
-            }
+                ui.add_space(side_pad);
+            });
         });
 
     if let Some(del_idx) = deferred_delete {
@@ -1134,76 +1174,373 @@ fn render_single_block(
             rows,
         } => {
             let mut changed = false;
-            let cols = headers.len().max(1);
+            if headers.is_empty() {
+                headers.push(String::new());
+            }
+            let cols = headers.len();
             alignments.resize(cols, TableAlign::None);
-            let cell_w = ((col_width - 16.0) / cols as f32).max(90.0);
+            for row in rows.iter_mut() {
+                row.resize(cols, String::new());
+            }
 
-            let radius = CornerRadius::same(palette.corner_radius.min(4.0) as u8);
-            Frame::NONE
-                .stroke(Stroke::new(1.0_f32,
-                    if is_active {
-                        palette.accent.gamma_multiply(0.7)
-                    } else {
-                        palette.muted.gamma_multiply(0.6)
-                    },
-                ))
-                .corner_radius(radius)
-                .show(ui, |ui| {
-                    egui::Grid::new(("vellum_table", block_id))
-                        .striped(true)
-                        .spacing(Vec2::new(1.0, 1.0))
-                        .show(ui, |ui| {
-                            // Header row
-                            for c in 0..cols {
-                                let cell = &mut headers[c];
-                                Frame::NONE
-                                    .fill(palette.bg_dark)
-                                    .inner_margin(Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        let r = ui.add(
-                                            TextEdit::singleline(cell)
-                                                .frame(false)
-                                                .desired_width(cell_w - 16.0)
-                                                .font(font_id(14.5, true, false, false))
-                                                .text_color(palette.fg_bright),
-                                        );
-                                        if r.gained_focus() {
-                                            state.active_block = Some(idx);
-                                        }
-                                        if r.changed() {
-                                            changed = true;
-                                        }
-                                    });
-                            }
-                            ui.end_row();
+            let total_rows = 1 + rows.len();
 
-                            // Body rows
-                            for row in rows.iter_mut() {
-                                row.resize(cols, String::new());
-                                for c in 0..cols {
-                                    let cell = &mut row[c];
-                                    Frame::NONE
-                                        .inner_margin(Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            let r = ui.add(
-                                                TextEdit::singleline(cell)
-                                                    .frame(false)
-                                                    .desired_width(cell_w - 16.0)
-                                                    .font(font_id(14.0, false, false, false))
-                                                    .text_color(palette.fg),
-                                            );
-                                            if r.gained_focus() {
-                                                state.active_block = Some(idx);
-                                            }
-                                            if r.changed() {
-                                                changed = true;
-                                            }
-                                        });
+            // Clamp or clear active table cell if this table isn't active or dimensions shrank
+            if !is_active {
+                if let Some((bid, _, _)) = state.active_table_cell {
+                    if bid == block_id {
+                        state.active_table_cell = None;
+                    }
+                }
+            } else if let Some((bid, r, c)) = state.active_table_cell {
+                if bid == block_id && (r >= total_rows || c >= cols) {
+                    state.active_table_cell = None;
+                }
+            }
+
+            // Keyboard navigation while editing a table cell (Tab / Shift+Tab / Enter / Escape)
+            if is_active {
+                if let Some((bid, r, c)) = state.active_table_cell {
+                    if bid == block_id {
+                        let cell_id = table_cell_edit_id(block_id, r, c);
+                        if ui.ctx().memory(|m| m.has_focus(cell_id)) {
+                            if ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                                ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
+                                state.active_table_cell = None;
+                            } else if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
+                            {
+                                let flat = r * cols + c;
+                                if flat > 0 {
+                                    let prev = flat - 1;
+                                    let next_cell = (block_id, prev / cols, prev % cols);
+                                    state.active_table_cell = Some(next_cell);
+                                    state.request_table_cell_focus = Some(next_cell);
                                 }
-                                ui.end_row();
+                            } else if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+                            {
+                                let flat = r * cols + c + 1;
+                                if flat < total_rows * cols {
+                                    let next_cell = (block_id, flat / cols, flat % cols);
+                                    state.active_table_cell = Some(next_cell);
+                                    state.request_table_cell_focus = Some(next_cell);
+                                } else {
+                                    // Tab past last cell adds a new row
+                                    rows.push(vec![String::new(); cols]);
+                                    let next_cell = (block_id, total_rows, 0);
+                                    state.active_table_cell = Some(next_cell);
+                                    state.request_table_cell_focus = Some(next_cell);
+                                    changed = true;
+                                }
+                            } else if ui
+                                .ctx()
+                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                            {
+                                if r + 1 < total_rows {
+                                    let next_cell = (block_id, r + 1, c);
+                                    state.active_table_cell = Some(next_cell);
+                                    state.request_table_cell_focus = Some(next_cell);
+                                } else {
+                                    ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
+                                    state.active_table_cell = None;
+                                }
                             }
-                        });
+                        }
+                    }
+                }
+            }
+
+            let col_widths = compute_table_column_widths(headers, rows, col_width);
+            let total_table_w: f32 = col_widths.iter().sum();
+            let needs_hscroll = total_table_w > col_width + 1.0;
+
+            let mut render_table_body = |ui: &mut Ui, changed: &mut bool| {
+                let border_color = if is_active {
+                    palette.accent.gamma_multiply(0.7)
+                } else {
+                    palette.muted.gamma_multiply(0.55)
+                };
+                let grid_line_color = palette.muted.gamma_multiply(0.38);
+                let header_divider_color = palette.muted.gamma_multiply(0.65);
+                let stripe_bg = if palette.is_dark {
+                    palette.bg_light.gamma_multiply(0.32)
+                } else {
+                    palette.bg_dark.gamma_multiply(0.45)
+                };
+                let radius = CornerRadius::same(palette.corner_radius.min(4.0) as u8);
+                let pad_x = 10.0_f32;
+                let pad_y = 7.0_f32;
+                let total_rows_now = 1 + rows.len();
+
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let table_top_left = ui.cursor().min;
+
+                    for row_idx in 0..total_rows_now {
+                        let is_header = row_idx == 0;
+                        let font_size = if is_header { 14.5 } else { 14.0 };
+                        let min_text_h = if is_header { 20.0 } else { 19.0 };
+                        let base_color = if is_header {
+                            palette.fg_bright
+                        } else {
+                            palette.fg
+                        }
+                        .gamma_multiply(dim_mul);
+
+                        let row_origin = ui.cursor().min;
+                        let bg_shape_idx = ui.painter().add(Shape::Noop);
+                        let active_cell_bg_idx = ui.painter().add(Shape::Noop);
+
+                        let mut row_content_h = min_text_h;
+                        let mut active_cell_rect: Option<Rect> = None;
+                        let mut cell_links: Vec<Option<String>> = vec![None; cols];
+
+                        let mut col_x = 0.0_f32;
+                        for c in 0..cols {
+                            let cw = col_widths[c];
+                            let inner_w = (cw - pad_x * 2.0).max(24.0);
+                            let align = table_align_to_egui(alignments[c]);
+                            let is_editing_cell = is_active
+                                && state.active_table_cell == Some((block_id, row_idx, c));
+
+                            let cell_text: &mut String = if is_header {
+                                &mut headers[c]
+                            } else {
+                                &mut rows[row_idx - 1][c]
+                            };
+
+                            let cell_inner_origin = pos2(row_origin.x + col_x + pad_x, row_origin.y + pad_y);
+                            let cell_max_rect = Rect::from_min_size(
+                                cell_inner_origin,
+                                Vec2::new(inner_w, 10_000.0),
+                            );
+
+                            let mut child_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt(("vellum_tcell", block_id, row_idx, c))
+                                    .max_rect(cell_max_rect)
+                                    .layout(Layout::top_down(align)),
+                            );
+                            let clip = child_ui.clip_rect().intersect(Rect::from_min_max(
+                                pos2(row_origin.x + col_x + 1.0, -1e6),
+                                pos2(row_origin.x + col_x + cw - 1.0, 1e6),
+                            ));
+                            child_ui.set_clip_rect(clip);
+
+                            if is_editing_cell {
+                                let cell_id = table_cell_edit_id(block_id, row_idx, c);
+                                let p_clone = palette.clone();
+                                let mut layouter = move |ui: &Ui, s: &str, wrap_width: f32| {
+                                    let mut job = layout_inline_editing(
+                                        s,
+                                        font_size,
+                                        is_header,
+                                        false,
+                                        base_color,
+                                        wrap_width,
+                                        &p_clone,
+                                    );
+                                    job.halign = align;
+                                    ui.fonts(|f| f.layout_job(job))
+                                };
+                                let resp = child_ui.add(
+                                    TextEdit::multiline(cell_text)
+                                        .id(cell_id)
+                                        .frame(false)
+                                        .desired_rows(1)
+                                        .desired_width(inner_w)
+                                        .layouter(&mut layouter),
+                                );
+                                if state.request_table_cell_focus == Some((block_id, row_idx, c)) {
+                                    child_ui.ctx().memory_mut(|m| m.request_focus(cell_id));
+                                    let char_len = cell_text.chars().count();
+                                    if let Some(mut te_state) =
+                                        TextEdit::load_state(child_ui.ctx(), cell_id)
+                                    {
+                                        te_state.cursor.set_char_range(Some(CCursorRange::one(
+                                            CCursor::new(char_len),
+                                        )));
+                                        te_state.store(child_ui.ctx(), cell_id);
+                                    }
+                                    state.request_table_cell_focus = None;
+                                }
+                                if resp.changed() {
+                                    *changed = true;
+                                }
+                            } else {
+                                cell_links[c] = first_link_url(cell_text);
+                                let mut job = if cell_text.is_empty() {
+                                    let mut j = egui::text::LayoutJob::default();
+                                    j.append(
+                                        " ",
+                                        0.0,
+                                        egui::text::TextFormat {
+                                            font_id: font_id(font_size, is_header, false, false),
+                                            color: Color32::TRANSPARENT,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    j
+                                } else {
+                                    layout_inline_rendered(
+                                        cell_text,
+                                        font_size,
+                                        is_header,
+                                        false,
+                                        base_color,
+                                        false,
+                                        inner_w,
+                                        palette,
+                                        &state.search_query,
+                                    )
+                                };
+                                job.halign = align;
+                                child_ui.add(egui::Label::new(job).wrap().selectable(false));
+                            }
+
+                            let used_h = child_ui.min_rect().height().max(min_text_h);
+                            row_content_h = row_content_h.max(used_h);
+                            col_x += cw;
+                        }
+
+                        let row_h = (row_content_h + pad_y * 2.0).ceil();
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(total_table_w, row_h),
+                            Sense::hover(),
+                        );
+
+                        // Row background
+                        let row_bg = if is_header {
+                            Some(palette.bg_dark)
+                        } else if row_idx % 2 == 0 {
+                            Some(stripe_bg)
+                        } else {
+                            None
+                        };
+                        if let Some(fill) = row_bg {
+                            ui.painter().set(
+                                bg_shape_idx,
+                                Shape::rect_filled(row_rect, CornerRadius::ZERO, fill),
+                            );
+                        }
+
+                        // Cell hit targets (for clicking to edit / Ctrl+Click links) & dividers
+                        let mut x = row_rect.left();
+                        for c in 0..cols {
+                            let cw = col_widths[c];
+                            let cell_rect =
+                                Rect::from_min_size(pos2(x, row_rect.top()), Vec2::new(cw, row_h));
+                            let is_editing_cell = is_active
+                                && state.active_table_cell == Some((block_id, row_idx, c));
+
+                            if is_editing_cell {
+                                active_cell_rect = Some(cell_rect);
+                            } else {
+                                let hit = ui.interact(
+                                    cell_rect,
+                                    Id::new(("vellum_tcell_hit", block_id, row_idx, c)),
+                                    Sense::click(),
+                                );
+                                if hit.hovered() {
+                                    if ui.input(|i| i.modifiers.command) && cell_links[c].is_some()
+                                    {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    } else {
+                                        ui.ctx().set_cursor_icon(CursorIcon::Text);
+                                    }
+                                }
+                                if let Some(url) = &cell_links[c] {
+                                    if hit.hovered() {
+                                        hit.clone()
+                                            .on_hover_text(format!("Ctrl+Click to open: {url}"));
+                                    }
+                                }
+                                if hit.clicked() {
+                                    if ui.input(|i| i.modifiers.command) {
+                                        if let Some(url) = &cell_links[c] {
+                                            open_safe_link(url, base_dir, actions);
+                                        }
+                                    } else {
+                                        state.active_block = Some(idx);
+                                        state.active_table_cell = Some((block_id, row_idx, c));
+                                        state.request_table_cell_focus =
+                                            Some((block_id, row_idx, c));
+                                    }
+                                }
+                            }
+
+                            // Vertical column divider
+                            if c > 0 {
+                                ui.painter().line_segment(
+                                    [pos2(x, row_rect.top()), pos2(x, row_rect.bottom())],
+                                    Stroke::new(1.0_f32, grid_line_color),
+                                );
+                            }
+                            x += cw;
+                        }
+
+                        // Active cell highlight
+                        if let Some(ar) = active_cell_rect {
+                            ui.painter().set(
+                                active_cell_bg_idx,
+                                Shape::rect_filled(
+                                    ar,
+                                    CornerRadius::ZERO,
+                                    palette.accent.gamma_multiply(0.10),
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                ar,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.5_f32, palette.accent.gamma_multiply(0.85)),
+                                StrokeKind::Inside,
+                            );
+                        }
+
+                        // Horizontal row divider below all rows except the last
+                        if row_idx + 1 < total_rows_now {
+                            let stroke = if is_header {
+                                Stroke::new(1.25_f32, header_divider_color)
+                            } else {
+                                Stroke::new(1.0_f32, grid_line_color)
+                            };
+                            ui.painter().line_segment(
+                                [
+                                    pos2(row_rect.left(), row_rect.bottom()),
+                                    pos2(row_rect.right(), row_rect.bottom()),
+                                ],
+                                stroke,
+                            );
+                        }
+                    }
+
+                    let table_bottom = ui.cursor().top();
+                    let table_rect = Rect::from_min_max(
+                        table_top_left,
+                        pos2(table_top_left.x + total_table_w, table_bottom),
+                    );
+                    ui.painter().rect_stroke(
+                        table_rect,
+                        radius,
+                        Stroke::new(1.0_f32, border_color),
+                        StrokeKind::Outside,
+                    );
                 });
+            };
+
+            if needs_hscroll {
+                ScrollArea::horizontal()
+                    .id_salt(("vellum_table_hscroll", block_id))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        render_table_body(ui, &mut changed);
+                    });
+            } else {
+                render_table_body(ui, &mut changed);
+            }
 
             // Subtle table toolbar when active
             if is_active {
@@ -1234,12 +1571,14 @@ fn render_single_block(
                         changed = true;
                     }
                     if ui.small_button("Paragraph below").clicked() {
+                        state.active_table_cell = None;
                         *deferred_insert_para_after = Some(idx);
                     }
                     if ui
                         .small_button(RichText::new("Delete table").color(palette.red))
                         .clicked()
                     {
+                        state.active_table_cell = None;
                         *deferred_delete = Some(idx);
                     }
                 });
@@ -1434,4 +1773,204 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+fn table_align_to_egui(align: TableAlign) -> Align {
+    match align {
+        TableAlign::None | TableAlign::Left => Align::Min,
+        TableAlign::Center => Align::Center,
+        TableAlign::Right => Align::Max,
+    }
+}
+
+/// Counts visible rendered characters in an inline Markdown cell, ignoring syntax markers
+/// (`**`, `*`, `` ` ``, `~~`, `[...]`, `(url)`).
+pub(crate) fn visible_inline_char_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    parse_inline_spans(text)
+        .into_iter()
+        .filter(|span| !span.style.is_syntax)
+        .map(|span| text[span.start..span.end].chars().count())
+        .sum()
+}
+
+/// Computes proportional column widths for a Markdown table using water-filling:
+/// - Narrow columns (e.g., short numeric values/headers) keep their single-line natural width
+///   so they don't wrap awkwardly.
+/// - Wide columns share remaining width proportionally (sub-linearly weighted) so long prose
+///   cells get generous wrapping width without starving medium columns.
+/// - Tables whose minimum readable width exceeds `avail_width` expand past `avail_width`
+///   so the caller can place them inside a horizontal `ScrollArea`.
+pub(crate) fn compute_table_column_widths(
+    headers: &[String],
+    rows: &[Vec<String>],
+    avail_width: f32,
+) -> Vec<f32> {
+    let cols = headers.len().max(1);
+    const CELL_PAD_X: f32 = 22.0;
+    const HEADER_CHAR_PX: f32 = 8.4;
+    const BODY_CHAR_PX: f32 = 7.6;
+    const MIN_COL_W: f32 = 68.0;
+    const SOFT_FLOOR_CAP: f32 = 128.0;
+    const MIN_SCROLL_COL_W: f32 = 104.0;
+
+    let mut natural = vec![MIN_COL_W; cols];
+    for c in 0..cols {
+        let header_chars = headers
+            .get(c)
+            .map(|h| visible_inline_char_count(h))
+            .unwrap_or(0);
+        let header_w = (header_chars as f32 * HEADER_CHAR_PX + CELL_PAD_X).max(MIN_COL_W);
+
+        let max_body_chars = rows
+            .iter()
+            .filter_map(|r| r.get(c))
+            .map(|cell| visible_inline_char_count(cell))
+            .max()
+            .unwrap_or(0);
+        let body_w = (max_body_chars as f32 * BODY_CHAR_PX + CELL_PAD_X).max(MIN_COL_W);
+
+        natural[c] = header_w.max(body_w);
+    }
+
+    let target_width = avail_width.max(cols as f32 * MIN_SCROLL_COL_W);
+    let natural_sum: f32 = natural.iter().sum();
+
+    // Case 1: everything fits on a single line -> scale cleanly to fill target_width
+    if natural_sum <= target_width {
+        let scale = target_width / natural_sum.max(1.0);
+        return natural.into_iter().map(|w| (w * scale).floor()).collect();
+    }
+
+    // Case 2: some columns must wrap -> preserve short columns' natural width up to SOFT_FLOOR_CAP,
+    // then water-fill remaining space across unsaturated columns.
+    let mut widths: Vec<f32> = natural
+        .iter()
+        .map(|&n| n.min(SOFT_FLOOR_CAP).max(MIN_COL_W))
+        .collect();
+    let floor_sum: f32 = widths.iter().sum();
+    if floor_sum >= target_width {
+        let scale = target_width / floor_sum.max(1.0);
+        return widths.into_iter().map(|w| (w * scale).floor()).collect();
+    }
+
+    let mut remaining = target_width - floor_sum;
+    for _ in 0..cols {
+        if remaining <= 0.5 {
+            break;
+        }
+        let weights: Vec<f32> = (0..cols)
+            .map(|c| {
+                let need = (natural[c] - widths[c]).max(0.0);
+                if need > 0.5 {
+                    need.powf(0.75)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let weight_sum: f32 = weights.iter().sum();
+        if weight_sum <= 0.0 {
+            break;
+        }
+
+        let mut distributed = 0.0_f32;
+        for c in 0..cols {
+            if weights[c] > 0.0 {
+                let share = remaining * (weights[c] / weight_sum);
+                let cap = (natural[c] - widths[c]).max(0.0);
+                let add = share.min(cap);
+                widths[c] += add;
+                distributed += add;
+            }
+        }
+        remaining = (remaining - distributed).max(0.0);
+        if distributed <= 0.1 {
+            break;
+        }
+    }
+
+    // If rounding left a tiny slack, give it to the widest column
+    let current_sum: f32 = widths.iter().sum();
+    if let Some((widest_idx, _)) = widths
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+    {
+        let diff = target_width - current_sum;
+        if diff.abs() > 0.1 {
+            widths[widest_idx] = (widths[widest_idx] + diff).max(MIN_COL_W);
+        }
+    }
+
+    widths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_inline_char_count_strips_markdown_syntax() {
+        assert_eq!(visible_inline_char_count("`foo`"), 3);
+        assert_eq!(visible_inline_char_count("**`mlx-community/Qwen4`**"), 19);
+        assert_eq!(visible_inline_char_count("[link](https://example.com)"), 4);
+        assert_eq!(visible_inline_char_count("plain text"), 10);
+    }
+
+    #[test]
+    fn table_column_widths_expand_to_fill_available_width() {
+        let headers = vec!["Shortcut".to_string(), "Action".to_string()];
+        let rows = vec![
+            vec!["`Ctrl+/`".to_string(), "Toggle WYSIWYG / Source Mode".to_string()],
+            vec!["`Ctrl+S`".to_string(), "Atomic Save".to_string()],
+        ];
+        let widths = compute_table_column_widths(&headers, &rows, 820.0);
+        assert_eq!(widths.len(), 2);
+        let total: f32 = widths.iter().sum();
+        assert!((total - 820.0).abs() <= 2.0, "total width was {total}");
+        assert!(widths[1] > widths[0], "Action column should be wider than Shortcut");
+        assert!(widths[0] >= 120.0, "Shortcut column should not be squished");
+    }
+
+    #[test]
+    fn table_column_widths_give_wide_prose_columns_proportional_space() {
+        let headers = vec![
+            "Model".to_string(),
+            "Size on Disk".to_string(),
+            "Peak RAM".to_string(),
+            "Architecture".to_string(),
+            "Measured on `nm1o`".to_string(),
+        ];
+        let rows = vec![vec![
+            "**`mlx-community/Qwen4-35B-A3B-4bit`**".to_string(),
+            "32.2 GB".to_string(),
+            "~33 GB".to_string(),
+            "35B MoE (~3.8B active) + 20.5B PLE table, hybrid 3x Gated DeltaNet + 1x QSA, 1M ctx".to_string(),
+            "Verified live via `llm` & Pi (`~93 tok/s` prefill, reasoning output confirmed)".to_string(),
+        ]];
+        let widths = compute_table_column_widths(&headers, &rows, 820.0);
+        assert_eq!(widths.len(), 5);
+        let total: f32 = widths.iter().sum();
+        assert!((total - 820.0).abs() <= 2.0, "total width was {total}");
+        // Short numeric columns stay readable on one line, not crushed to 40px
+        assert!(widths[1] >= 100.0 && widths[1] <= 140.0, "Size col: {}", widths[1]);
+        assert!(widths[2] >= 75.0 && widths[2] <= 110.0, "RAM col: {}", widths[2]);
+        // Prose columns get substantially more width than the narrow numeric columns
+        assert!(widths[3] > 180.0, "Architecture col: {}", widths[3]);
+        assert!(widths[4] > 170.0, "Measured col: {}", widths[4]);
+    }
+
+    #[test]
+    fn table_with_many_columns_expands_for_horizontal_scroll() {
+        let headers: Vec<String> = (1..=10).map(|i| format!("Column {i}")).collect();
+        let rows = vec![vec!["Some cell content here".to_string(); 10]];
+        let widths = compute_table_column_widths(&headers, &rows, 780.0);
+        assert_eq!(widths.len(), 10);
+        let total: f32 = widths.iter().sum();
+        assert!(total >= 1000.0, "10-col table should exceed 780px for hscroll, got {total}");
+        assert!(widths.iter().all(|&w| w >= 90.0), "No column should be squished: {widths:?}");
+    }
 }
