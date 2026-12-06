@@ -8,9 +8,9 @@ use crate::export::{export_html_file, export_pdf_file};
 use crate::highlight::CodeHighlighter;
 use crate::images::LocalImageCache;
 use crate::io::{
-    atomic_write, clear_recovery_backup, file_mtime, normalized_parent, read_markdown_file,
+    atomic_write, clear_recovery_backup, file_signature, normalized_parent, read_markdown_file,
     reveal_in_file_manager, scan_workspace_tree, validate_new_filename, write_recovery_backup,
-    TreeEntry,
+    FileSignature, TreeEntry,
 };
 use crate::markdown::{Block, BlockKind, Document, OutlineEntry, TableAlign};
 use crate::theme::{configure_fonts, font_id, FontPreset, ThemePalette, ThemeWatcher};
@@ -25,7 +25,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+/// Poll interval for the lightweight background watcher that tracks the open file's
+/// `(mtime, len, ino)` signature so live reload works even when Vellum is unfocused
+/// in a split pane without scheduling idle repaints on hidden workspaces.
+const FILE_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Multiplier for `MouseWheelUnit::Point` (touchpad / precision scroll) events.
 /// Wayland/Hyprland (with Omarchy's default `touchpad.scroll_factor = 0.4`) delivers
@@ -83,6 +88,42 @@ enum BgJobResult {
     PdfExport(Result<PathBuf, String>),
 }
 
+struct FileWatcher {
+    _stop_tx: mpsc::Sender<()>,
+    rx: Receiver<()>,
+}
+
+impl FileWatcher {
+    fn start(
+        path: PathBuf,
+        initial_sig: Option<FileSignature>,
+        ctx: Option<egui::Context>,
+        poll_interval: Duration,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut last_sig = initial_sig;
+            while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(poll_interval) {
+                let sig = file_signature(&path);
+                if sig != last_sig {
+                    last_sig = sig;
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                    if let Some(ref egui_ctx) = ctx {
+                        egui_ctx.request_repaint();
+                    }
+                }
+            }
+        });
+        Self {
+            _stop_tx: stop_tx,
+            rx,
+        }
+    }
+}
+
 enum DialogResult {
     OpenFile(Option<PathBuf>),
     SaveAs {
@@ -109,7 +150,8 @@ pub struct VellumApp {
     cached_source_outline: (u64, usize, Vec<OutlineEntry>),
 
     current_file: Option<PathBuf>,
-    last_disk_mtime: Option<SystemTime>,
+    last_disk_sig: Option<FileSignature>,
+    file_watcher: Option<FileWatcher>,
     external_change_detected: bool,
     external_file_deleted: bool,
     last_mtime_check: Instant,
@@ -185,7 +227,8 @@ impl VellumApp {
             cached_source_outline: (0, 0, Vec::new()),
 
             current_file: None,
-            last_disk_mtime: None,
+            last_disk_sig: None,
+            file_watcher: None,
             external_change_detected: false,
             external_file_deleted: false,
             last_mtime_check: Instant::now(),
@@ -232,7 +275,7 @@ impl VellumApp {
                 app.sidebar_tab = SidebarTab::Files;
                 app.sidebar_open = true;
             } else if path.is_file() {
-                app.load_file_now(path);
+                app.load_file_now(&cc.egui_ctx, path);
             } else {
                 // Non-existent file path passed on CLI -> start a new file targeted at that path
                 app.doc = Document::default();
@@ -243,6 +286,7 @@ impl VellumApp {
                 }
                 app.current_file = Some(path);
                 app.dirty = false;
+                app.restart_file_watcher(&cc.egui_ctx);
                 app.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
             }
         }
@@ -383,7 +427,8 @@ impl VellumApp {
                 self.wysiwyg_dirty_since_sync = false;
                 self.source_dirty_since_sync = false;
                 self.current_file = None;
-                self.last_disk_mtime = None;
+                self.last_disk_sig = None;
+                self.file_watcher = None;
                 self.external_change_detected = false;
                 self.external_file_deleted = false;
                 self.dirty = false;
@@ -395,7 +440,7 @@ impl VellumApp {
             }
             PendingAction::OpenFile(path) => {
                 clear_recovery_backup(self.current_file.as_deref());
-                self.load_file_now(path);
+                self.load_file_now(ctx, path);
             }
             PendingAction::OpenFileDialog => {
                 self.open_file_dialog_async(ctx);
@@ -432,14 +477,67 @@ impl VellumApp {
         });
     }
 
-    fn load_file_now(&mut self, path: PathBuf) {
-        match read_markdown_file(&path) {
-            Ok((content, mtime)) => {
+    fn restart_file_watcher(&mut self, ctx: &egui::Context) {
+        self.file_watcher = self.current_file.clone().map(|path| {
+            FileWatcher::start(
+                path,
+                self.last_disk_sig,
+                Some(ctx.clone()),
+                FILE_WATCH_INTERVAL,
+            )
+        });
+    }
+
+    fn check_external_file_changes(&mut self) {
+        let Some(path) = self.current_file.clone() else {
+            return;
+        };
+        let disk_sig = file_signature(&path);
+        if disk_sig == self.last_disk_sig && !self.external_file_deleted {
+            return;
+        }
+        if disk_sig.is_none() {
+            if self.last_disk_sig.is_some() {
+                self.external_change_detected = true;
+                self.external_file_deleted = true;
+            }
+            return;
+        }
+
+        if !self.dirty {
+            // Buffer is clean: auto-reload seamlessly while preserving viewport and active block.
+            if let Ok((content, sig)) = read_markdown_file(&path) {
                 self.doc = Document::from_markdown(&content);
                 self.source_buffer = content;
                 self.wysiwyg_dirty_since_sync = false;
                 self.source_dirty_since_sync = false;
-                self.last_disk_mtime = mtime;
+                self.last_disk_sig = sig.or(disk_sig);
+                self.external_change_detected = false;
+                self.external_file_deleted = false;
+                self.history.clear();
+                let max_block = self.doc.blocks.len().saturating_sub(1);
+                if let Some(active) = self.wysiwyg.active_block {
+                    self.wysiwyg.active_block = Some(active.min(max_block));
+                }
+                self.wysiwyg.active_table_cell = None;
+                self.set_toast(format!("Reloaded {}", self.doc_title()), false);
+            }
+            // On transient read errors (e.g. non-atomic writer mid-flush), keep last_disk_sig
+            // untouched so the next check retries cleanly.
+        } else {
+            self.external_change_detected = true;
+            self.external_file_deleted = false;
+        }
+    }
+
+    fn load_file_now(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match read_markdown_file(&path) {
+            Ok((content, sig)) => {
+                self.doc = Document::from_markdown(&content);
+                self.source_buffer = content;
+                self.wysiwyg_dirty_since_sync = false;
+                self.source_dirty_since_sync = false;
+                self.last_disk_sig = sig;
                 self.external_change_detected = false;
                 self.external_file_deleted = false;
                 self.dirty = false;
@@ -447,6 +545,7 @@ impl VellumApp {
                 self.history.clear();
                 self.images.clear();
                 self.wysiwyg.active_block = Some(0);
+                self.wysiwyg.active_table_cell = None;
                 if self.workspace_root.is_none() {
                     let parent = normalized_parent(&path);
                     if parent.is_dir() {
@@ -454,6 +553,7 @@ impl VellumApp {
                     }
                 }
                 self.current_file = Some(path);
+                self.restart_file_watcher(ctx);
                 self.set_toast(format!("Opened {}", self.doc_title()), false);
             }
             Err(e) => {
@@ -464,12 +564,12 @@ impl VellumApp {
 
     fn save_current(&mut self, ctx: &egui::Context, then: Option<PendingAction>) -> bool {
         if let Some(path) = self.current_file.clone() {
-            // Re-verify disk mtime before overwriting if we haven't already warned the user.
+            // Re-verify disk signature before overwriting if we haven't already warned the user.
             if !self.external_change_detected {
-                let disk_mtime = file_mtime(&path);
-                if self.last_disk_mtime.is_some() && disk_mtime != self.last_disk_mtime {
+                let disk_sig = file_signature(&path);
+                if disk_sig != self.last_disk_sig {
                     self.external_change_detected = true;
-                    self.external_file_deleted = disk_mtime.is_none();
+                    self.external_file_deleted = disk_sig.is_none();
                     self.set_toast(
                         "File changed on disk — click Reload or press Ctrl+S again to overwrite",
                         true,
@@ -480,15 +580,16 @@ impl VellumApp {
 
             let content = self.current_markdown();
             match atomic_write(&path, &content) {
-                Ok(mtime) => {
+                Ok(sig) => {
                     self.source_buffer = content;
                     self.wysiwyg_dirty_since_sync = false;
-                    self.last_disk_mtime = mtime;
+                    self.last_disk_sig = sig;
                     self.external_change_detected = false;
                     self.external_file_deleted = false;
                     self.dirty = false;
                     self.recovery_dirty = false;
                     clear_recovery_backup(Some(&path));
+                    self.restart_file_watcher(ctx);
                     self.set_toast(format!("Saved {}", self.doc_title()), false);
                     if let Some(action) = then {
                         self.execute_pending_action(ctx, action);
@@ -529,16 +630,17 @@ impl VellumApp {
         }
         let content = self.current_markdown();
         match atomic_write(&path, &content) {
-            Ok(mtime) => {
+            Ok(sig) => {
                 clear_recovery_backup(self.current_file.as_deref());
                 self.source_buffer = content;
                 self.wysiwyg_dirty_since_sync = false;
                 self.current_file = Some(path.clone());
-                self.last_disk_mtime = mtime;
+                self.last_disk_sig = sig;
                 self.external_change_detected = false;
                 self.external_file_deleted = false;
                 self.dirty = false;
                 self.recovery_dirty = false;
+                self.restart_file_watcher(ctx);
                 if self.workspace_root.is_none() {
                     let parent = normalized_parent(&path);
                     if parent.is_dir() {
@@ -1069,7 +1171,7 @@ impl VellumApp {
                 match result {
                     DialogResult::OpenFile(Some(path)) => {
                         clear_recovery_backup(self.current_file.as_deref());
-                        self.load_file_now(path);
+                        self.load_file_now(ctx, path);
                     }
                     DialogResult::SaveAs {
                         path: Some(path),
@@ -1131,16 +1233,16 @@ impl VellumApp {
             self.theme_watcher.apply_to_ctx(ctx);
         }
 
-        // 2. External file modification / deletion check (~1.5s)
-        if self.last_mtime_check.elapsed() >= Duration::from_millis(1500) {
-            self.last_mtime_check = Instant::now();
-            if let Some(path) = &self.current_file {
-                let disk_mtime = file_mtime(path);
-                if self.last_disk_mtime.is_some() && disk_mtime != self.last_disk_mtime {
-                    self.external_change_detected = true;
-                    self.external_file_deleted = disk_mtime.is_none();
-                }
+        // 2. External file modification / deletion check (watcher event + 1.5s fallback while active)
+        let mut watcher_fired = false;
+        if let Some(watcher) = &self.file_watcher {
+            while watcher.rx.try_recv().is_ok() {
+                watcher_fired = true;
             }
+        }
+        if watcher_fired || self.last_mtime_check.elapsed() >= Duration::from_millis(1500) {
+            self.last_mtime_check = Instant::now();
+            self.check_external_file_changes();
         }
 
         let is_focused = ctx.input(|i| i.focused);
@@ -1169,6 +1271,9 @@ impl VellumApp {
         // so hidden Hyprland workspaces never trigger occluded Wayland redraws.
         if is_focused || self.bg_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(750));
+        } else if let Some(toast) = &self.toast {
+            let remaining = toast.expires.saturating_duration_since(Instant::now());
+            ctx.request_repaint_after(remaining + Duration::from_millis(50));
         }
     }
 }
@@ -1626,8 +1731,9 @@ impl eframe::App for VellumApp {
                                         self.external_change_detected = false;
                                         self.external_file_deleted = false;
                                         if let Some(p) = &self.current_file {
-                                            self.last_disk_mtime = file_mtime(p);
+                                            self.last_disk_sig = file_signature(p);
                                         }
+                                        self.restart_file_watcher(ctx);
                                     }
                                 });
                             });
@@ -2304,6 +2410,36 @@ mod tests {
     fn blend_opaque_preserves_full_alpha() {
         let c = blend_opaque(Color32::from_rgb(20, 20, 30), Color32::from_rgb(60, 70, 90), 0.5);
         assert_eq!(c.a(), 255);
+    }
+
+    #[test]
+    fn file_watcher_stays_silent_until_disk_change_and_tracks_delete_recreate() {
+        let tmp = std::env::temp_dir().join(format!("vellum_watch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("live.md");
+        std::fs::write(&file, "# Initial\n").unwrap();
+
+        let initial_sig = file_signature(&file);
+        let watcher = FileWatcher::start(file.clone(), initial_sig, None, Duration::from_millis(25));
+
+        // Unchanged file must not fire notifications
+        assert!(watcher.rx.recv_timeout(Duration::from_millis(90)).is_err());
+
+        // External edit triggers promptly
+        std::fs::write(&file, "# Updated content\n").unwrap();
+        assert!(watcher.rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+        // Deleting the file triggers promptly
+        std::fs::remove_file(&file).unwrap();
+        assert!(watcher.rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+        // Recreating the file triggers promptly
+        std::fs::write(&file, "# Recreated\n").unwrap();
+        assert!(watcher.rx.recv_timeout(Duration::from_millis(500)).is_ok());
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
