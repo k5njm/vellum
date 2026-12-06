@@ -47,10 +47,40 @@ pub fn validate_new_filename(raw: &str) -> Result<String, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSignature {
+    pub mtime: SystemTime,
+    pub len: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+fn file_signature_from_meta(meta: &fs::Metadata) -> Option<FileSignature> {
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileSignature {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+pub fn file_signature(path: &Path) -> Option<FileSignature> {
+    let meta = fs::metadata(path).ok()?;
+    file_signature_from_meta(&meta)
+}
+
 /// Atomically writes UTF-8 content to `target` by writing to a sibling temp file
 /// with `O_EXCL` and restrictive permissions, calling `sync_all()`, renaming into place,
 /// and syncing the parent directory. Preserves symlinks by updating the canonical target.
-pub fn atomic_write(target: &Path, content: &str) -> Result<Option<SystemTime>, String> {
+pub fn atomic_write(target: &Path, content: &str) -> Result<Option<FileSignature>, String> {
     let resolved_target: PathBuf = match fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() => {
             fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
@@ -130,10 +160,10 @@ pub fn atomic_write(target: &Path, content: &str) -> Result<Option<SystemTime>, 
         let _ = dir_handle.sync_all();
     }
 
-    Ok(file_mtime(&resolved_target))
+    Ok(file_signature(&resolved_target))
 }
 
-pub fn read_markdown_file(path: &Path) -> Result<(String, Option<SystemTime>), String> {
+pub fn read_markdown_file(path: &Path) -> Result<(String, Option<FileSignature>), String> {
     let meta = fs::metadata(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -142,14 +172,11 @@ pub fn read_markdown_file(path: &Path) -> Result<(String, Option<SystemTime>), S
     if meta.len() > 50 * 1024 * 1024 {
         return Err("File exceeds 50 MiB safety limit".to_string());
     }
+    // Capture signature before reading so a concurrent write mid-read still triggers a follow-up reload.
+    let sig = file_signature_from_meta(&meta);
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read UTF-8 file {}: {e}", path.display()))?;
-    let mtime = meta.modified().ok();
-    Ok((text, mtime))
-}
-
-pub fn file_mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+    Ok((text, sig))
 }
 
 pub fn recovery_dir() -> PathBuf {
@@ -451,6 +478,30 @@ mod tests {
             normalized_parent(Path::new("/tmp/note.md")),
             PathBuf::from("/tmp")
         );
+    }
+
+    #[test]
+    fn file_signature_tracks_regular_files_and_changes() {
+        let tmp_dir = unique_tmp("sig");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        assert_eq!(file_signature(&tmp_dir), None);
+
+        let file = tmp_dir.join("watch.md");
+        assert_eq!(file_signature(&file), None);
+
+        fs::write(&file, "hello").unwrap();
+        let sig1 = file_signature(&file).expect("regular file should have a signature");
+        assert_eq!(sig1.len, 5);
+
+        fs::write(&file, "hello world!").unwrap();
+        let sig2 = file_signature(&file).expect("updated file should have a signature");
+        assert_eq!(sig2.len, 12);
+        assert_ne!(sig1, sig2);
+
+        fs::remove_file(&file).unwrap();
+        assert_eq!(file_signature(&file), None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
