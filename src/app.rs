@@ -1,24 +1,30 @@
 use crate::editor::history::UndoHistory;
 use crate::editor::wysiwyg::{
-    apply_inline_wrap, insert_block_after_active, render_wysiwyg, set_active_block_heading,
-    toggle_active_blockquote, CursorPlacement, EditorAction, WysiwygState,
+    apply_inline_wrap, consume_exact_key, insert_block_after_active, is_wysiwyg_block_focused,
+    render_wysiwyg, set_active_block_heading, toggle_active_blockquote, CursorPlacement,
+    EditorAction, WysiwygState,
 };
 use crate::export::{export_html_file, export_pdf_file};
 use crate::highlight::CodeHighlighter;
 use crate::images::LocalImageCache;
 use crate::io::{
-    atomic_write, clear_recovery_backup, file_mtime, read_markdown_file, reveal_in_file_manager,
-    scan_workspace_tree, write_recovery_backup, TreeEntry,
+    atomic_write, clear_recovery_backup, file_mtime, normalized_parent, read_markdown_file,
+    reveal_in_file_manager, scan_workspace_tree, validate_new_filename, write_recovery_backup,
+    TreeEntry,
 };
-use crate::markdown::{Block, BlockKind, Document, ListKind, TableAlign};
-use crate::theme::{configure_fonts, font_id, ThemeWatcher};
+use crate::markdown::{Block, BlockKind, Document, OutlineEntry, TableAlign};
+use crate::theme::{configure_fonts, font_id, FontPreset, ThemePalette, ThemeWatcher};
+use crate::ui::icons::{quiet_icon_button, Icon};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarTab};
 use egui::{
-    Align, CornerRadius, CursorIcon, Event, Frame, Key, Margin, Modifiers, MouseWheelUnit,
-    RichText, ScrollArea, Sense, SidePanel, Stroke, TextEdit, TopBottomPanel, Ui, Vec2,
-    ViewportCommand,
+    Align, Color32, CursorIcon, Event, Frame, Id, Key, Margin, Modifiers, MouseWheelUnit,
+    PopupCloseBehavior, RichText, ScrollArea, Sense, SidePanel, Stroke, TextEdit, TopBottomPanel,
+    Ui, Vec2, ViewportCommand,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Multiplier for `MouseWheelUnit::Point` (touchpad / precision scroll) events.
@@ -35,40 +41,22 @@ const LINE_SCROLL_SPEED: f32 = 200.0;
 /// 100ms exponential smoothing buffer (which triggers when `delta.length() >= 8.0`).
 const MAX_DIRECT_POINT_DELTA: f32 = 7.0;
 
-const WELCOME_DOC: &str = r#"# Welcome to Vellum
+const WELCOME_DOC: &str = r#"# Vellum
 
-A fast, **100% local**, memory-safe Rust Markdown editor inspired by Typora.
+A quiet, **100% local**, Omarchy-styled Markdown editor with full WYSIWYG rendering and an Omawrite-style Code mode.
 
 ## Quick Start
 
-Type standard Markdown anywhere and it formats immediately:
+- Click the **Sidebar** icon below (or `Ctrl+Shift+L`) for the Outline & Files drawer
+- Click the **WYSIWYG / Code** icon below (or `Ctrl+/`) to switch between full Markdown rendering and Omawrite-style formatted Markdown
+- Click **A** to cycle typography (`Sans`, `iA Writer Duo`, `iA Writer Mono`)
+- Type `# `, `- `, `- [ ] `, `> `, ```` ```rust ````, or `| A | B |` anywhere to format live
 
-- Type `# ` through `###### ` for headings (`Ctrl+1`..`Ctrl+6`)
-- Type `- `, `1. `, or `- [ ] ` for lists and interactive checkboxes
-- Type `> ` for a blockquote, or `---` + Enter for a divider
-- Type ```` ```rust ```` + Enter for a syntax-highlighted code block
-- Type `| Column A | Column B |` + Enter for an editable GFM table
-- Press `Ctrl+/` anytime to toggle **WYSIWYG** and **Source Mode**
-
-- [x] Pure Rust native GPU renderer (`egui` + `wgpu`)
+- [x] Full GFM rendering (tables, syntax-highlighted code blocks, checkboxes, local images)
 - [x] Live Omarchy theme sync & atomic crash-safe file saves
-- [ ] Open a `.md` file (`Ctrl+O`) or folder (`Ctrl+Shift+O`) to begin writing
+- [ ] Open a `.md` file (`Ctrl+O`) to begin writing
 
-> **Privacy & Safety**: Vellum never makes network requests, blocks remote tracking images, saves files atomically, and sanitizes all HTML & PDF exports.
-
-```rust
-fn main() {
-    println!("Fast, safe, local Markdown editing.");
-}
-```
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Ctrl+/` | Toggle WYSIWYG / Source Mode |
-| `Ctrl+S` | Atomic Save |
-| `Ctrl+B` / `Ctrl+I` | Bold / Italic |
-| `Ctrl+Shift+L` | Toggle Sidebar |
-| `F8` | Focus Mode |
+> **Quiet by default**: No top menu bar—every extra action lives under the bottom-left `⋯` menu or keyboard shortcuts (`F1`).
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,20 +79,44 @@ struct Toast {
     expires: Instant,
 }
 
+enum BgJobResult {
+    PdfExport(Result<PathBuf, String>),
+}
+
+enum DialogResult {
+    OpenFile(Option<PathBuf>),
+    SaveAs {
+        path: Option<PathBuf>,
+        then: Option<PendingAction>,
+    },
+    OpenFolder(Option<PathBuf>),
+    ExportHtml(Option<PathBuf>),
+    ExportPdf(Option<PathBuf>),
+    InsertImage {
+        path: Option<PathBuf>,
+        replace_block_idx: Option<usize>,
+    },
+}
+
 pub struct VellumApp {
     doc: Document,
     source_buffer: String,
     mode: EditorMode,
     wysiwyg: WysiwygState,
     history: UndoHistory,
+    wysiwyg_dirty_since_sync: bool,
+    source_dirty_since_sync: bool,
+    cached_source_outline: (u64, usize, Vec<OutlineEntry>),
 
     current_file: Option<PathBuf>,
     last_disk_mtime: Option<SystemTime>,
     external_change_detected: bool,
+    external_file_deleted: bool,
     last_mtime_check: Instant,
     dirty: bool,
     last_recovery_write: Instant,
     recovery_dirty: bool,
+    was_focused: bool,
 
     workspace_root: Option<PathBuf>,
     workspace_tree: Vec<TreeEntry>,
@@ -114,18 +126,25 @@ pub struct VellumApp {
 
     find_open: bool,
     replace_open: bool,
+    find_needs_focus: bool,
     find_query: String,
     replace_text: String,
     find_match_cursor: usize,
 
     show_shortcuts: bool,
     new_file_modal: bool,
+    new_file_needs_focus: bool,
     new_file_name: String,
+    new_file_error: Option<String>,
     pending_unsaved: Option<PendingAction>,
     allow_close_now: bool,
 
+    bg_rx: Option<Receiver<BgJobResult>>,
+    dialog_rx: Option<Receiver<DialogResult>>,
+
     toast: Option<Toast>,
     last_window_title: String,
+    font_preset: FontPreset,
     theme_watcher: ThemeWatcher,
     highlighter: CodeHighlighter,
     images: LocalImageCache,
@@ -133,48 +152,75 @@ pub struct VellumApp {
 
 impl VellumApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        configure_fonts(&cc.egui_ctx);
+        let font_preset = FontPreset::Sans;
+        configure_fonts(&cc.egui_ctx, font_preset);
         cc.egui_ctx.options_mut(|o| {
             o.line_scroll_speed = LINE_SCROLL_SPEED;
         });
         let theme_watcher = ThemeWatcher::new();
         theme_watcher.apply_to_ctx(&cc.egui_ctx);
 
+        let show_welcome = initial_path.is_none() && consume_first_run_welcome();
+        let initial_md = if show_welcome { WELCOME_DOC } else { "" };
+
         let mut app = Self {
-            doc: Document::from_markdown(WELCOME_DOC),
-            source_buffer: WELCOME_DOC.to_string(),
+            doc: if initial_md.is_empty() {
+                Document::default()
+            } else {
+                Document::from_markdown(initial_md)
+            },
+            source_buffer: initial_md.to_string(),
             mode: EditorMode::Wysiwyg,
-            wysiwyg: WysiwygState::default(),
+            wysiwyg: WysiwygState {
+                request_focus: if initial_path.is_none() && !show_welcome {
+                    Some((0, CursorPlacement::Start))
+                } else {
+                    None
+                },
+                ..WysiwygState::default()
+            },
             history: UndoHistory::new(),
+            wysiwyg_dirty_since_sync: false,
+            source_dirty_since_sync: false,
+            cached_source_outline: (0, 0, Vec::new()),
 
             current_file: None,
             last_disk_mtime: None,
             external_change_detected: false,
+            external_file_deleted: false,
             last_mtime_check: Instant::now(),
             dirty: false,
             last_recovery_write: Instant::now(),
             recovery_dirty: false,
+            was_focused: true,
 
             workspace_root: None,
             workspace_tree: Vec::new(),
-            sidebar_open: true,
+            sidebar_open: false,
             sidebar_tab: SidebarTab::Outline,
             sidebar_filter: String::new(),
 
             find_open: false,
             replace_open: false,
+            find_needs_focus: false,
             find_query: String::new(),
             replace_text: String::new(),
             find_match_cursor: 0,
 
             show_shortcuts: false,
             new_file_modal: false,
+            new_file_needs_focus: false,
             new_file_name: String::new(),
+            new_file_error: None,
             pending_unsaved: None,
             allow_close_now: false,
 
+            bg_rx: None,
+            dialog_rx: None,
+
             toast: None,
             last_window_title: String::new(),
+            font_preset,
             theme_watcher,
             highlighter: CodeHighlighter::new(),
             images: LocalImageCache::default(),
@@ -184,19 +230,20 @@ impl VellumApp {
             if path.is_dir() {
                 app.set_workspace(path);
                 app.sidebar_tab = SidebarTab::Files;
+                app.sidebar_open = true;
             } else if path.is_file() {
                 app.load_file_now(path);
             } else {
                 // Non-existent file path passed on CLI -> start a new file targeted at that path
                 app.doc = Document::default();
                 app.source_buffer = String::new();
-                if let Some(parent) = path.parent() {
-                    if parent.is_dir() {
-                        app.set_workspace(parent.to_path_buf());
-                    }
+                let parent = normalized_parent(&path);
+                if parent.is_dir() {
+                    app.set_workspace(parent);
                 }
                 app.current_file = Some(path);
                 app.dirty = false;
+                app.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
             }
         }
 
@@ -213,7 +260,13 @@ impl VellumApp {
 
     fn current_markdown(&self) -> String {
         match self.mode {
-            EditorMode::Wysiwyg => self.doc.to_markdown(),
+            EditorMode::Wysiwyg => {
+                if self.wysiwyg_dirty_since_sync || self.source_buffer.is_empty() {
+                    self.doc.to_markdown()
+                } else {
+                    self.source_buffer.clone()
+                }
+            }
             EditorMode::Source => self.source_buffer.clone(),
         }
     }
@@ -230,7 +283,7 @@ impl VellumApp {
     fn base_dir(&self) -> Option<PathBuf> {
         self.current_file
             .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .map(|p| normalized_parent(p))
             .or_else(|| self.workspace_root.clone())
     }
 
@@ -248,63 +301,135 @@ impl VellumApp {
     fn toggle_mode(&mut self) {
         match self.mode {
             EditorMode::Wysiwyg => {
-                self.source_buffer = self.doc.to_markdown();
+                if self.wysiwyg_dirty_since_sync {
+                    self.source_buffer = self.doc.to_markdown();
+                    self.wysiwyg_dirty_since_sync = false;
+                }
+                self.source_dirty_since_sync = false;
                 self.mode = EditorMode::Source;
             }
             EditorMode::Source => {
-                self.history.push_structural(&self.doc, self.wysiwyg.active_block);
-                self.doc = Document::from_markdown(&self.source_buffer);
-                self.wysiwyg.active_block = Some(0);
+                if self.source_dirty_since_sync {
+                    self.history
+                        .push_structural(&self.doc, self.wysiwyg.active_block);
+                    self.doc = Document::from_markdown(&self.source_buffer);
+                    self.wysiwyg.active_block = Some(0);
+                    self.source_dirty_since_sync = false;
+                    self.wysiwyg_dirty_since_sync = false;
+                }
                 self.mode = EditorMode::Wysiwyg;
             }
         }
     }
 
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
-        self.recovery_dirty = true;
-    }
-
-    fn request_or_run(&mut self, action: PendingAction) {
-        if self.dirty {
-            self.pending_unsaved = Some(action);
-        } else {
-            self.execute_pending_action(action);
+    fn active_outline(&mut self) -> Vec<OutlineEntry> {
+        match self.mode {
+            EditorMode::Wysiwyg => self.doc.outline(),
+            EditorMode::Source => {
+                let mut h = DefaultHasher::new();
+                self.source_buffer.hash(&mut h);
+                let hash = h.finish();
+                let len = self.source_buffer.len();
+                if self.cached_source_outline.0 != hash || self.cached_source_outline.1 != len {
+                    let parsed = Document::from_markdown(&self.source_buffer);
+                    self.cached_source_outline = (hash, len, parsed.outline());
+                }
+                self.cached_source_outline.2.clone()
+            }
         }
     }
 
-    fn execute_pending_action(&mut self, action: PendingAction) {
+    fn mark_wysiwyg_dirty(&mut self) {
+        self.dirty = true;
+        self.recovery_dirty = true;
+        self.wysiwyg_dirty_since_sync = true;
+    }
+
+    fn mark_source_dirty(&mut self) {
+        self.dirty = true;
+        self.recovery_dirty = true;
+        self.source_dirty_since_sync = true;
+    }
+
+    fn surrender_any_focus(ctx: &egui::Context) {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+
+    fn request_or_run(&mut self, ctx: &egui::Context, action: PendingAction) {
+        if self.dirty {
+            Self::surrender_any_focus(ctx);
+            self.pending_unsaved = Some(action);
+        } else {
+            self.execute_pending_action(ctx, action);
+        }
+    }
+
+    fn execute_pending_action(&mut self, ctx: &egui::Context, action: PendingAction) {
         match action {
             PendingAction::CloseApp => {
+                clear_recovery_backup(self.current_file.as_deref());
                 self.allow_close_now = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.request_repaint();
             }
             PendingAction::NewDocument => {
                 clear_recovery_backup(self.current_file.as_deref());
                 self.doc = Document::default();
                 self.source_buffer.clear();
+                self.wysiwyg_dirty_since_sync = false;
+                self.source_dirty_since_sync = false;
                 self.current_file = None;
                 self.last_disk_mtime = None;
                 self.external_change_detected = false;
+                self.external_file_deleted = false;
                 self.dirty = false;
                 self.recovery_dirty = false;
                 self.history.clear();
+                self.images.clear();
                 self.wysiwyg.active_block = Some(0);
                 self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
             }
             PendingAction::OpenFile(path) => {
+                clear_recovery_backup(self.current_file.as_deref());
                 self.load_file_now(path);
             }
             PendingAction::OpenFileDialog => {
-                let mut dlg = rfd::FileDialog::new()
-                    .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"]);
-                if let Some(dir) = self.base_dir() {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(path) = dlg.pick_file() {
-                    self.load_file_now(path);
-                }
+                self.open_file_dialog_async(ctx);
             }
         }
+    }
+
+    fn spawn_file_dialog<F>(&mut self, ctx: &egui::Context, f: F)
+    where
+        F: FnOnce() -> DialogResult + Send + 'static,
+    {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = f();
+            let _ = tx.send(result);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn open_file_dialog_async(&mut self, ctx: &egui::Context) {
+        let base_dir = self.base_dir();
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"]);
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::OpenFile(dlg.pick_file())
+        });
     }
 
     fn load_file_now(&mut self, path: PathBuf) {
@@ -312,18 +437,23 @@ impl VellumApp {
             Ok((content, mtime)) => {
                 self.doc = Document::from_markdown(&content);
                 self.source_buffer = content;
+                self.wysiwyg_dirty_since_sync = false;
+                self.source_dirty_since_sync = false;
                 self.last_disk_mtime = mtime;
                 self.external_change_detected = false;
+                self.external_file_deleted = false;
                 self.dirty = false;
                 self.recovery_dirty = false;
                 self.history.clear();
+                self.images.clear();
                 self.wysiwyg.active_block = Some(0);
                 if self.workspace_root.is_none() {
-                    if let Some(parent) = path.parent() {
-                        self.set_workspace(parent.to_path_buf());
+                    let parent = normalized_parent(&path);
+                    if parent.is_dir() {
+                        self.set_workspace(parent);
                     }
                 }
-                self.current_file = Some(path.clone());
+                self.current_file = Some(path);
                 self.set_toast(format!("Opened {}", self.doc_title()), false);
             }
             Err(e) => {
@@ -332,17 +462,37 @@ impl VellumApp {
         }
     }
 
-    fn save_current(&mut self) -> bool {
+    fn save_current(&mut self, ctx: &egui::Context, then: Option<PendingAction>) -> bool {
         if let Some(path) = self.current_file.clone() {
+            // Re-verify disk mtime before overwriting if we haven't already warned the user.
+            if !self.external_change_detected {
+                let disk_mtime = file_mtime(&path);
+                if self.last_disk_mtime.is_some() && disk_mtime != self.last_disk_mtime {
+                    self.external_change_detected = true;
+                    self.external_file_deleted = disk_mtime.is_none();
+                    self.set_toast(
+                        "File changed on disk — click Reload or press Ctrl+S again to overwrite",
+                        true,
+                    );
+                    return false;
+                }
+            }
+
             let content = self.current_markdown();
             match atomic_write(&path, &content) {
                 Ok(mtime) => {
+                    self.source_buffer = content;
+                    self.wysiwyg_dirty_since_sync = false;
                     self.last_disk_mtime = mtime;
                     self.external_change_detected = false;
+                    self.external_file_deleted = false;
                     self.dirty = false;
                     self.recovery_dirty = false;
                     clear_recovery_backup(Some(&path));
                     self.set_toast(format!("Saved {}", self.doc_title()), false);
+                    if let Some(action) = then {
+                        self.execute_pending_action(ctx, action);
+                    }
                     true
                 }
                 Err(e) => {
@@ -351,20 +501,29 @@ impl VellumApp {
                 }
             }
         } else {
-            self.save_as()
+            self.save_as_async(ctx, then);
+            true
         }
     }
 
-    fn save_as(&mut self) -> bool {
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("Markdown", &["md", "markdown"])
-            .set_file_name(self.doc_title());
-        if let Some(dir) = self.base_dir() {
-            dlg = dlg.set_directory(dir);
-        }
-        let Some(mut path) = dlg.save_file() else {
-            return false;
-        };
+    fn save_as_async(&mut self, ctx: &egui::Context, then: Option<PendingAction>) {
+        let doc_title = self.doc_title();
+        let base_dir = self.base_dir();
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .add_filter("Markdown", &["md", "markdown"])
+                .set_file_name(doc_title);
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::SaveAs {
+                path: dlg.save_file(),
+                then,
+            }
+        });
+    }
+
+    fn complete_save_as(&mut self, ctx: &egui::Context, mut path: PathBuf, then: Option<PendingAction>) {
         if path.extension().is_none() {
             path.set_extension("md");
         }
@@ -372,109 +531,124 @@ impl VellumApp {
         match atomic_write(&path, &content) {
             Ok(mtime) => {
                 clear_recovery_backup(self.current_file.as_deref());
+                self.source_buffer = content;
+                self.wysiwyg_dirty_since_sync = false;
                 self.current_file = Some(path.clone());
                 self.last_disk_mtime = mtime;
                 self.external_change_detected = false;
+                self.external_file_deleted = false;
                 self.dirty = false;
                 self.recovery_dirty = false;
                 if self.workspace_root.is_none() {
-                    if let Some(parent) = path.parent() {
-                        self.set_workspace(parent.to_path_buf());
+                    let parent = normalized_parent(&path);
+                    if parent.is_dir() {
+                        self.set_workspace(parent);
                     }
                 } else {
                     self.refresh_workspace();
                 }
                 self.set_toast(format!("Saved {}", self.doc_title()), false);
-                true
+                if let Some(action) = then {
+                    self.execute_pending_action(ctx, action);
+                }
             }
             Err(e) => {
                 self.set_toast(e, true);
-                false
             }
         }
     }
 
-    fn open_folder_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new();
-        if let Some(dir) = self.base_dir() {
-            dlg = dlg.set_directory(dir);
-        }
-        if let Some(folder) = dlg.pick_folder() {
-            self.set_workspace(folder);
-            self.sidebar_open = true;
-            self.sidebar_tab = SidebarTab::Files;
-        }
-    }
-
-    fn export_html_dialog(&mut self) {
-        let stem = self
-            .current_file
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("document");
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("HTML Document", &["html"])
-            .set_file_name(format!("{stem}.html"));
-        if let Some(dir) = self.base_dir() {
-            dlg = dlg.set_directory(dir);
-        }
-        let Some(path) = dlg.save_file() else {
-            return;
-        };
-        let md = self.current_markdown();
-        match export_html_file(
-            &path,
-            &md,
-            &self.doc_title(),
-            &self.highlighter,
-            &self.theme_watcher.palette,
-        ) {
-            Ok(()) => self.set_toast(format!("Exported HTML → {}", path.display()), false),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    fn export_pdf_dialog(&mut self) {
-        let stem = self
-            .current_file
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("document");
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("PDF Document", &["pdf"])
-            .set_file_name(format!("{stem}.pdf"));
-        if let Some(dir) = self.base_dir() {
-            dlg = dlg.set_directory(dir);
-        }
-        let Some(path) = dlg.save_file() else {
-            return;
-        };
-        let md = self.current_markdown();
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
         let base_dir = self.base_dir();
-        match export_pdf_file(
-            &path,
-            &md,
-            &self.doc_title(),
-            base_dir.as_deref(),
-            &self.highlighter,
-            &self.theme_watcher.palette,
-        ) {
-            Ok(()) => self.set_toast(format!("Exported PDF → {}", path.display()), false),
-            Err(e) => self.set_toast(e, true),
-        }
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::OpenFolder(dlg.pick_folder())
+        });
     }
 
-    fn insert_image_dialog(&mut self, replace_block_idx: Option<usize>) {
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
-        if let Some(dir) = self.base_dir() {
-            dlg = dlg.set_directory(dir);
-        }
-        let Some(chosen) = dlg.pick_file() else {
+    fn export_html_dialog(&mut self, ctx: &egui::Context) {
+        let stem = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("document")
+            .to_string();
+        let base_dir = self.base_dir();
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .add_filter("HTML Document", &["html"])
+                .set_file_name(format!("{stem}.html"));
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::ExportHtml(dlg.save_file())
+        });
+    }
+
+    fn export_pdf_dialog(&mut self, ctx: &egui::Context) {
+        if self.bg_rx.is_some() {
+            self.set_toast("A PDF export is already running…", false);
             return;
-        };
+        }
+        let stem = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("document")
+            .to_string();
+        let base_dir = self.base_dir();
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .add_filter("PDF Document", &["pdf"])
+                .set_file_name(format!("{stem}.pdf"));
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::ExportPdf(dlg.save_file())
+        });
+    }
+
+    fn start_pdf_export(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let md = self.current_markdown();
+        let title = self.doc_title();
+        let base_dir = self.base_dir();
+        let palette = self.theme_watcher.palette.clone();
+        let ctx_clone = ctx.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.bg_rx = Some(rx);
+        self.set_toast("Exporting PDF…", false);
+
+        std::thread::spawn(move || {
+            let hl = CodeHighlighter::new();
+            let res = export_pdf_file(&path, &md, &title, base_dir.as_deref(), &hl, &palette)
+                .map(|()| path);
+            let _ = tx.send(BgJobResult::PdfExport(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn insert_image_dialog(&mut self, ctx: &egui::Context, replace_block_idx: Option<usize>) {
+        let base_dir = self.base_dir();
+        self.spawn_file_dialog(ctx, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+            if let Some(dir) = base_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            DialogResult::InsertImage {
+                path: dlg.pick_file(),
+                replace_block_idx,
+            }
+        });
+    }
+
+    fn complete_insert_image(&mut self, chosen: PathBuf, replace_block_idx: Option<usize>) {
         let display_path = if let Some(base) = self.base_dir() {
             chosen
                 .strip_prefix(&base)
@@ -494,7 +668,8 @@ impl VellumApp {
                 self.doc.blocks.get(idx).map(|b| &b.kind),
                 Some(BlockKind::Image { .. })
             ) {
-                self.history.push_structural(&self.doc, self.wysiwyg.active_block);
+                self.history
+                    .push_structural(&self.doc, self.wysiwyg.active_block);
                 if let Some(BlockKind::Image { path, alt: a, .. }) =
                     self.doc.blocks.get_mut(idx).map(|b| &mut b.kind)
                 {
@@ -503,7 +678,7 @@ impl VellumApp {
                         *a = alt;
                     }
                 }
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
         } else {
             insert_block_after_active(
@@ -516,102 +691,199 @@ impl VellumApp {
                     title: String::new(),
                 }),
             );
-            self.mark_dirty();
+            self.mark_wysiwyg_dirty();
+        }
+    }
+
+    /// Processes keyboard accelerators for the Unsaved Changes modal *before* any
+    /// editor panel runs so `S` / `C` / `D` / `Enter` can never leak into a `TextEdit`.
+    fn handle_unsaved_modal_keys(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_unsaved.clone() else {
+            return;
+        };
+        let key_cancel = consume_exact_key(ctx, Modifiers::NONE, Key::Escape)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::C);
+        let key_discard = consume_exact_key(ctx, Modifiers::NONE, Key::D);
+        let key_save = consume_exact_key(ctx, Modifiers::NONE, Key::S)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::Enter);
+
+        if key_cancel {
+            self.pending_unsaved = None;
+        } else if key_discard {
+            self.pending_unsaved = None;
+            self.execute_pending_action(ctx, pending);
+        } else if key_save {
+            self.pending_unsaved = None;
+            self.save_current(ctx, Some(pending));
         }
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_unsaved.is_some() {
+            return;
+        }
+        if self.new_file_modal {
+            if consume_exact_key(ctx, Modifiers::NONE, Key::Escape) {
+                self.new_file_modal = false;
+                self.new_file_error = None;
+            }
+            return;
+        }
+
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::Slash)) {
-            self.toggle_mode();
+        // Check Ctrl+Shift+* shortcuts BEFORE Ctrl+* so modifiers can never collide.
+        if consume_exact_key(ctx, cmd_shift, Key::S) {
+            self.save_as_async(ctx, None);
+        } else if consume_exact_key(ctx, cmd, Key::S) {
+            self.save_current(ctx, None);
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
-            self.save_current();
+
+        if consume_exact_key(ctx, cmd_shift, Key::O) {
+            self.open_folder_dialog(ctx);
+        } else if consume_exact_key(ctx, cmd, Key::O) {
+            self.request_or_run(ctx, PendingAction::OpenFileDialog);
         }
-        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::S)) {
-            self.save_as();
-        }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::O)) {
-            self.request_or_run(PendingAction::OpenFileDialog);
-        }
-        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::O)) {
-            self.open_folder_dialog();
-        }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::N)) {
-            self.request_or_run(PendingAction::NewDocument);
-        }
-        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::L)) {
+
+        if consume_exact_key(ctx, cmd_shift, Key::L) {
             self.sidebar_open = !self.sidebar_open;
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::F)) {
+
+        if consume_exact_key(ctx, cmd, Key::Slash) {
+            self.toggle_mode();
+        }
+
+        if consume_exact_key(ctx, cmd, Key::N) {
+            self.request_or_run(ctx, PendingAction::NewDocument);
+        }
+
+        if consume_exact_key(ctx, cmd, Key::F) {
             self.find_open = true;
             self.replace_open = false;
+            self.find_needs_focus = true;
+            self.wysiwyg.search_query = self.find_query.clone();
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::H)) {
+        if consume_exact_key(ctx, cmd, Key::H) {
             self.find_open = true;
             self.replace_open = true;
+            self.find_needs_focus = true;
+            self.wysiwyg.search_query = self.find_query.clone();
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
+
+        if consume_exact_key(ctx, Modifiers::NONE, Key::F8) && self.mode == EditorMode::Wysiwyg {
             self.wysiwyg.focus_mode = !self.wysiwyg.focus_mode;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        if consume_exact_key(ctx, Modifiers::NONE, Key::F1) {
             self.show_shortcuts = !self.show_shortcuts;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+
+        // Only consume Escape when an overlay/bar is actually open (never block table cell exit or popups).
+        if (self.show_shortcuts || self.find_open)
+            && consume_exact_key(ctx, Modifiers::NONE, Key::Escape)
+        {
             if self.show_shortcuts {
                 self.show_shortcuts = false;
             } else if self.find_open {
                 self.find_open = false;
                 self.wysiwyg.search_query.clear();
-            } else if self.new_file_modal {
-                self.new_file_modal = false;
             }
         }
 
-        // WYSIWYG-specific shortcuts
-        if self.mode == EditorMode::Wysiwyg {
-            if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::Z))
-                || ctx.input_mut(|i| i.consume_key(cmd, Key::Y))
-            {
+        // WYSIWYG-specific shortcuts: only fire when Shortcuts modal is closed and no utility
+        // input (Find, Replace, Sidebar Filter, Image Alt/Path) holds keyboard focus.
+        let any_focused = ctx.memory(|m| m.focused()).is_some();
+        let wysiwyg_edit_eligible = self.mode == EditorMode::Wysiwyg
+            && !self.show_shortcuts
+            && (!any_focused || is_wysiwyg_block_focused(ctx, &self.doc, &self.wysiwyg));
+
+        if wysiwyg_edit_eligible {
+            if consume_exact_key(ctx, cmd_shift, Key::Q) {
+                if toggle_active_blockquote(&mut self.doc, &mut self.wysiwyg, &mut self.history) {
+                    self.mark_wysiwyg_dirty();
+                }
+                return;
+            }
+
+            if consume_exact_key(ctx, cmd_shift, Key::Z) || consume_exact_key(ctx, cmd, Key::Y) {
                 if let Some(snap) = self.history.redo(&self.doc, self.wysiwyg.active_block) {
                     self.doc = snap.doc;
                     self.wysiwyg.active_block = snap.active_block;
-                    self.mark_dirty();
+                    if let Some(idx) = snap.active_block {
+                        self.wysiwyg.request_focus = Some((idx, CursorPlacement::End));
+                    }
+                    self.mark_wysiwyg_dirty();
                 }
-            } else if ctx.input_mut(|i| i.consume_key(cmd, Key::Z)) {
+            } else if consume_exact_key(ctx, cmd, Key::Z) {
                 if let Some(snap) = self.history.undo(&self.doc, self.wysiwyg.active_block) {
                     self.doc = snap.doc;
                     self.wysiwyg.active_block = snap.active_block;
-                    self.mark_dirty();
+                    if let Some(idx) = snap.active_block {
+                        self.wysiwyg.request_focus = Some((idx, CursorPlacement::End));
+                    }
+                    self.mark_wysiwyg_dirty();
                 }
             }
 
-            if ctx.input_mut(|i| i.consume_key(cmd, Key::B))
-                && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "**", "**")
+            if consume_exact_key(ctx, cmd, Key::B)
+                && apply_inline_wrap(
+                    ctx,
+                    &mut self.doc,
+                    &mut self.wysiwyg,
+                    &mut self.history,
+                    "**",
+                    "**",
+                )
             {
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
-            if ctx.input_mut(|i| i.consume_key(cmd, Key::I))
-                && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "*", "*")
+            if consume_exact_key(ctx, cmd, Key::I)
+                && apply_inline_wrap(
+                    ctx,
+                    &mut self.doc,
+                    &mut self.wysiwyg,
+                    &mut self.history,
+                    "*",
+                    "*",
+                )
             {
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
-            if ctx.input_mut(|i| i.consume_key(cmd, Key::E))
-                && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "`", "`")
+            if consume_exact_key(ctx, cmd, Key::E)
+                && apply_inline_wrap(
+                    ctx,
+                    &mut self.doc,
+                    &mut self.wysiwyg,
+                    &mut self.history,
+                    "`",
+                    "`",
+                )
             {
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
-            if ctx.input_mut(|i| i.consume_key(cmd, Key::K))
-                && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "[", "](https://)")
+            if consume_exact_key(ctx, cmd, Key::K)
+                && apply_inline_wrap(
+                    ctx,
+                    &mut self.doc,
+                    &mut self.wysiwyg,
+                    &mut self.history,
+                    "[",
+                    "](https://)",
+                )
             {
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
-            if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::X))
-                && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "~~", "~~")
+            if consume_exact_key(ctx, cmd_shift, Key::X)
+                && apply_inline_wrap(
+                    ctx,
+                    &mut self.doc,
+                    &mut self.wysiwyg,
+                    &mut self.history,
+                    "~~",
+                    "~~",
+                )
             {
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
 
             for (key, lvl) in [
@@ -623,19 +895,19 @@ impl VellumApp {
                 (Key::Num5, 5),
                 (Key::Num6, 6),
             ] {
-                if ctx.input_mut(|i| i.consume_key(cmd, key))
-                    && set_active_block_heading(&mut self.doc, &mut self.wysiwyg, &mut self.history, lvl)
+                if consume_exact_key(ctx, cmd, key)
+                    && set_active_block_heading(
+                        &mut self.doc,
+                        &mut self.wysiwyg,
+                        &mut self.history,
+                        lvl,
+                    )
                 {
-                    self.mark_dirty();
+                    self.mark_wysiwyg_dirty();
                 }
             }
 
-            if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::Q))
-                && toggle_active_blockquote(&mut self.doc, &mut self.wysiwyg, &mut self.history)
-            {
-                self.mark_dirty();
-            }
-            if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::C)) {
+            if consume_exact_key(ctx, cmd_shift, Key::C) {
                 insert_block_after_active(
                     &mut self.doc,
                     &mut self.wysiwyg,
@@ -645,9 +917,9 @@ impl VellumApp {
                         code: String::new(),
                     }),
                 );
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
-            if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::T)) {
+            if consume_exact_key(ctx, cmd_shift, Key::T) {
                 insert_block_after_active(
                     &mut self.doc,
                     &mut self.wysiwyg,
@@ -658,8 +930,13 @@ impl VellumApp {
                         rows: vec![vec![String::new(), String::new()]],
                     }),
                 );
-                self.mark_dirty();
+                self.mark_wysiwyg_dirty();
             }
+        }
+
+        // Plain Ctrl+Q (checked after Ctrl+Shift+Q so blockquote toggle never quits the app!)
+        if consume_exact_key(ctx, cmd, Key::Q) {
+            self.request_or_run(ctx, PendingAction::CloseApp);
         }
     }
 
@@ -668,27 +945,46 @@ impl VellumApp {
         if q.is_empty() {
             return Vec::new();
         }
-        self.doc
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                if b.searchable_text().to_lowercase().contains(&q) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        match self.mode {
+            EditorMode::Wysiwyg => self
+                .doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    if b.searchable_text().to_lowercase().contains(&q) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            EditorMode::Source => self
+                .source_buffer
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    if line.to_lowercase().contains(&q) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        }
     }
 
     fn jump_to_match(&mut self, delta: isize) {
+        if self.mode != EditorMode::Wysiwyg {
+            return;
+        }
         let matches = self.find_matching_blocks();
         if matches.is_empty() {
             return;
         }
         let len = matches.len() as isize;
-        self.find_match_cursor = ((self.find_match_cursor as isize + delta).rem_euclid(len)) as usize;
+        self.find_match_cursor =
+            ((self.find_match_cursor as isize + delta).rem_euclid(len)) as usize;
         let block_idx = matches[self.find_match_cursor];
         let block_id = self.doc.blocks[block_idx].id;
         self.wysiwyg.active_block = Some(block_idx);
@@ -696,47 +992,48 @@ impl VellumApp {
     }
 
     fn replace_all_matches(&mut self) {
-        let q = self.find_query.clone();
+        let q = self.find_query.trim().to_string();
         if q.is_empty() {
             return;
         }
         let rep = self.replace_text.clone();
         match self.mode {
             EditorMode::Wysiwyg => {
-                self.history.push_structural(&self.doc, self.wysiwyg.active_block);
+                // Only snapshot undo history if at least one replacement will occur.
+                let mut preview_doc = self.doc.clone();
                 let mut count = 0usize;
-                for block in &mut self.doc.blocks {
+                for block in &mut preview_doc.blocks {
                     match &mut block.kind {
                         BlockKind::Heading { text, .. }
                         | BlockKind::Paragraph { text }
                         | BlockKind::BlockQuote { text }
                         | BlockKind::ListItem { text, .. } => {
-                            let c = text.matches(&q).count();
+                            let (replaced, c) = replace_case_insensitive(text, &q, &rep);
                             if c > 0 {
-                                *text = text.replace(&q, &rep);
+                                *text = replaced;
                                 count += c;
                             }
                         }
                         BlockKind::CodeBlock { code, .. } => {
-                            let c = code.matches(&q).count();
+                            let (replaced, c) = replace_case_insensitive(code, &q, &rep);
                             if c > 0 {
-                                *code = code.replace(&q, &rep);
+                                *code = replaced;
                                 count += c;
                             }
                         }
                         BlockKind::Table { headers, rows, .. } => {
                             for h in headers.iter_mut() {
-                                let c = h.matches(&q).count();
+                                let (replaced, c) = replace_case_insensitive(h, &q, &rep);
                                 if c > 0 {
-                                    *h = h.replace(&q, &rep);
+                                    *h = replaced;
                                     count += c;
                                 }
                             }
                             for row in rows.iter_mut() {
                                 for cell in row.iter_mut() {
-                                    let c = cell.matches(&q).count();
+                                    let (replaced, c) = replace_case_insensitive(cell, &q, &rep);
                                     if c > 0 {
-                                        *cell = cell.replace(&q, &rep);
+                                        *cell = replaced;
                                         count += c;
                                     }
                                 }
@@ -746,15 +1043,18 @@ impl VellumApp {
                     }
                 }
                 if count > 0 {
-                    self.mark_dirty();
+                    self.history
+                        .push_structural(&self.doc, self.wysiwyg.active_block);
+                    self.doc = preview_doc;
+                    self.mark_wysiwyg_dirty();
                 }
                 self.set_toast(format!("Replaced {count} occurrence(s)"), false);
             }
             EditorMode::Source => {
-                let count = self.source_buffer.matches(&q).count();
+                let (replaced, count) = replace_case_insensitive(&self.source_buffer, &q, &rep);
                 if count > 0 {
-                    self.source_buffer = self.source_buffer.replace(&q, &rep);
-                    self.mark_dirty();
+                    self.source_buffer = replaced;
+                    self.mark_source_dirty();
                 }
                 self.set_toast(format!("Replaced {count} occurrence(s)"), false);
             }
@@ -762,40 +1062,136 @@ impl VellumApp {
     }
 
     fn poll_background_housekeeping(&mut self, ctx: &egui::Context) {
+        // 0. Poll async file dialogs (off GUI thread so Wayland ping/pong never stalls)
+        if let Some(rx) = &self.dialog_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.dialog_rx = None;
+                match result {
+                    DialogResult::OpenFile(Some(path)) => {
+                        clear_recovery_backup(self.current_file.as_deref());
+                        self.load_file_now(path);
+                    }
+                    DialogResult::SaveAs {
+                        path: Some(path),
+                        then,
+                    } => {
+                        self.complete_save_as(ctx, path, then);
+                    }
+                    DialogResult::OpenFolder(Some(folder)) => {
+                        self.set_workspace(folder);
+                        self.sidebar_open = true;
+                        self.sidebar_tab = SidebarTab::Files;
+                    }
+                    DialogResult::ExportHtml(Some(path)) => {
+                        let md = self.current_markdown();
+                        match export_html_file(
+                            &path,
+                            &md,
+                            &self.doc_title(),
+                            &self.highlighter,
+                            &self.theme_watcher.palette,
+                        ) {
+                            Ok(()) => {
+                                self.set_toast(format!("Exported HTML → {}", path.display()), false)
+                            }
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                    DialogResult::ExportPdf(Some(path)) => {
+                        self.start_pdf_export(ctx, path);
+                    }
+                    DialogResult::InsertImage {
+                        path: Some(chosen),
+                        replace_block_idx,
+                    } => {
+                        self.complete_insert_image(chosen, replace_block_idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 0b. Poll async background jobs (PDF export)
+        if let Some(rx) = &self.bg_rx {
+            if let Ok(msg) = rx.try_recv() {
+                self.bg_rx = None;
+                match msg {
+                    BgJobResult::PdfExport(Ok(path)) => {
+                        self.set_toast(format!("Exported PDF → {}", path.display()), false);
+                    }
+                    BgJobResult::PdfExport(Err(e)) => {
+                        self.set_toast(e, true);
+                    }
+                }
+            }
+        }
+
         // 1. Live Omarchy theme watcher
         if self.theme_watcher.poll_reload() {
             self.theme_watcher.apply_to_ctx(ctx);
         }
 
-        // 2. External file modification check (~1.5s)
+        // 2. External file modification / deletion check (~1.5s)
         if self.last_mtime_check.elapsed() >= Duration::from_millis(1500) {
             self.last_mtime_check = Instant::now();
             if let Some(path) = &self.current_file {
                 let disk_mtime = file_mtime(path);
-                if disk_mtime.is_some() && disk_mtime != self.last_disk_mtime {
+                if self.last_disk_mtime.is_some() && disk_mtime != self.last_disk_mtime {
                     self.external_change_detected = true;
+                    self.external_file_deleted = disk_mtime.is_none();
                 }
             }
         }
 
-        // 3. Periodic local crash-recovery autosave (every 10s when dirty)
-        if self.recovery_dirty && self.last_recovery_write.elapsed() >= Duration::from_secs(10) {
+        let is_focused = ctx.input(|i| i.focused);
+
+        // 3. Local crash-recovery autosave (every 10s when dirty, or immediately on focus loss)
+        let focus_just_lost = self.was_focused && !is_focused;
+        self.was_focused = is_focused;
+        if self.recovery_dirty
+            && (focus_just_lost || self.last_recovery_write.elapsed() >= Duration::from_secs(10))
+        {
             self.last_recovery_write = Instant::now();
-            self.recovery_dirty = false;
             let content = self.current_markdown();
-            write_recovery_backup(self.current_file.as_deref(), &content);
+            if write_recovery_backup(self.current_file.as_deref(), &content).is_ok() {
+                self.recovery_dirty = false;
+            }
         }
 
-        // 4. Expire transient toasts
+        // 4. Expire transient toasts naturally by timestamp (never wipe on focus loss)
         if let Some(toast) = &self.toast {
             if Instant::now() >= toast.expires {
                 self.toast = None;
             }
         }
 
-        // Keep polling gently for Omarchy theme switches
-        ctx.request_repaint_after(Duration::from_millis(750));
+        // Only schedule gentle background repaints while focused (or while an async export runs)
+        // so hidden Hyprland workspaces never trigger occluded Wayland redraws.
+        if is_focused || self.bg_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(750));
+        }
     }
+}
+
+fn consume_first_run_welcome() -> bool {
+    let state_dir = dirs::state_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
+        .map(|d| d.join("vellum"));
+    let Some(dir) = state_dir else {
+        return false;
+    };
+    consume_first_run_marker(&dir.join("welcomed"))
+}
+
+fn consume_first_run_marker(marker: &Path) -> bool {
+    if marker.exists() {
+        return false;
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker, b"1\n");
+    true
 }
 
 impl eframe::App for VellumApp {
@@ -809,10 +1205,17 @@ impl eframe::App for VellumApp {
         // Guard window close if unsaved changes exist
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close_now {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            Self::surrender_any_focus(ctx);
             self.pending_unsaved = Some(PendingAction::CloseApp);
         }
         if self.allow_close_now {
             ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        // Process Unsaved Changes modal keys BEFORE any editor widget can swallow or type them.
+        self.handle_unsaved_modal_keys(ctx);
+        if self.allow_close_now {
             return;
         }
 
@@ -825,324 +1228,14 @@ impl eframe::App for VellumApp {
         }
 
         self.handle_global_shortcuts(ctx);
+        if self.allow_close_now {
+            return;
+        }
+
         let palette = self.theme_watcher.palette.clone();
+        let modal_open = self.pending_unsaved.is_some() || self.new_file_modal;
 
-        // 1. Top minimalist toolbar
-        TopBottomPanel::top("vellum_top_bar")
-            .exact_height(36.0)
-            .frame(
-                Frame::NONE
-                    .fill(palette.bg_dark)
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.35))),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui
-                        .selectable_label(self.sidebar_open, RichText::new("☰").size(15.0))
-                        .on_hover_text("Toggle Sidebar (Ctrl+Shift+L)")
-                        .clicked()
-                    {
-                        self.sidebar_open = !self.sidebar_open;
-                    }
-
-                    ui.separator();
-
-                    ui.menu_button("File", |ui| {
-                        if ui.button("New  (Ctrl+N)").clicked() {
-                            ui.close_menu();
-                            self.request_or_run(PendingAction::NewDocument);
-                        }
-                        if ui.button("Open File…  (Ctrl+O)").clicked() {
-                            ui.close_menu();
-                            self.request_or_run(PendingAction::OpenFileDialog);
-                        }
-                        if ui.button("Open Folder…  (Ctrl+Shift+O)").clicked() {
-                            ui.close_menu();
-                            self.open_folder_dialog();
-                        }
-                        ui.separator();
-                        if ui.button("Save  (Ctrl+S)").clicked() {
-                            ui.close_menu();
-                            self.save_current();
-                        }
-                        if ui.button("Save As…  (Ctrl+Shift+S)").clicked() {
-                            ui.close_menu();
-                            self.save_as();
-                        }
-                        ui.separator();
-                        if ui.button("Export HTML…").clicked() {
-                            ui.close_menu();
-                            self.export_html_dialog();
-                        }
-                        if ui.button("Export PDF…").clicked() {
-                            ui.close_menu();
-                            self.export_pdf_dialog();
-                        }
-                    });
-
-                    ui.menu_button("Insert", |ui| {
-                        for lvl in 1..=3 {
-                            if ui.button(format!("Heading {lvl}  (Ctrl+{lvl})")).clicked() {
-                                ui.close_menu();
-                                if self.mode == EditorMode::Wysiwyg
-                                    && set_active_block_heading(
-                                        &mut self.doc,
-                                        &mut self.wysiwyg,
-                                        &mut self.history,
-                                        lvl,
-                                    )
-                                {
-                                    self.mark_dirty();
-                                }
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Task Checkbox").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg {
-                                insert_block_after_active(
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                    Block::new(BlockKind::ListItem {
-                                        kind: ListKind::Task(false),
-                                        indent: 0,
-                                        text: String::new(),
-                                    }),
-                                );
-                                self.mark_dirty();
-                            }
-                        }
-                        if ui.button("Code Block  (Ctrl+Shift+C)").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg {
-                                insert_block_after_active(
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                    Block::new(BlockKind::CodeBlock {
-                                        lang: "rust".into(),
-                                        code: String::new(),
-                                    }),
-                                );
-                                self.mark_dirty();
-                            }
-                        }
-                        if ui.button("Table  (Ctrl+Shift+T)").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg {
-                                insert_block_after_active(
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                    Block::new(BlockKind::Table {
-                                        alignments: vec![TableAlign::None, TableAlign::None],
-                                        headers: vec!["Column 1".into(), "Column 2".into()],
-                                        rows: vec![vec![String::new(), String::new()]],
-                                    }),
-                                );
-                                self.mark_dirty();
-                            }
-                        }
-                        if ui.button("Blockquote  (Ctrl+Shift+Q)").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg
-                                && toggle_active_blockquote(
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                )
-                            {
-                                self.mark_dirty();
-                            }
-                        }
-                        if ui.button("Local Image…").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg {
-                                self.insert_image_dialog(None);
-                            }
-                        }
-                        if ui.button("Horizontal Rule").clicked() {
-                            ui.close_menu();
-                            if self.mode == EditorMode::Wysiwyg {
-                                insert_block_after_active(
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                    Block::new(BlockKind::ThematicBreak),
-                                );
-                                self.mark_dirty();
-                            }
-                        }
-                    });
-
-                    ui.menu_button("View", |ui| {
-                        let mode_label = if self.mode == EditorMode::Wysiwyg {
-                            "Switch to Source Mode  (Ctrl+/)"
-                        } else {
-                            "Switch to WYSIWYG Mode  (Ctrl+/)"
-                        };
-                        if ui.button(mode_label).clicked() {
-                            ui.close_menu();
-                            self.toggle_mode();
-                        }
-                        if ui.checkbox(&mut self.wysiwyg.focus_mode, "Focus Mode  (F8)").clicked() {
-                            ui.close_menu();
-                        }
-                        if ui.button("Find & Replace  (Ctrl+F)").clicked() {
-                            ui.close_menu();
-                            self.find_open = true;
-                        }
-                        ui.separator();
-                        if ui.button("Keyboard Shortcuts  (F1)").clicked() {
-                            ui.close_menu();
-                            self.show_shortcuts = true;
-                        }
-                    });
-
-                    // Quick inline formatting buttons in WYSIWYG
-                    if self.mode == EditorMode::Wysiwyg {
-                        ui.separator();
-                        if ui
-                            .add_enabled(self.history.can_undo(), egui::Button::new("Undo").small())
-                            .on_hover_text("Undo (Ctrl+Z)")
-                            .clicked()
-                        {
-                            if let Some(snap) =
-                                self.history.undo(&self.doc, self.wysiwyg.active_block)
-                            {
-                                self.doc = snap.doc;
-                                self.wysiwyg.active_block = snap.active_block;
-                                self.mark_dirty();
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.history.can_redo(), egui::Button::new("Redo").small())
-                            .on_hover_text("Redo (Ctrl+Shift+Z)")
-                            .clicked()
-                        {
-                            if let Some(snap) =
-                                self.history.redo(&self.doc, self.wysiwyg.active_block)
-                            {
-                                self.doc = snap.doc;
-                                self.wysiwyg.active_block = snap.active_block;
-                                self.mark_dirty();
-                            }
-                        }
-                        ui.separator();
-                        if ui
-                            .small_button(RichText::new("B").font(font_id(13.0, true, false, false)))
-                            .on_hover_text("Bold (Ctrl+B)")
-                            .clicked()
-                            && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "**", "**")
-                        {
-                            self.mark_dirty();
-                        }
-                        if ui
-                            .small_button(RichText::new("I").font(font_id(13.0, false, true, false)))
-                            .on_hover_text("Italic (Ctrl+I)")
-                            .clicked()
-                            && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "*", "*")
-                        {
-                            self.mark_dirty();
-                        }
-                        if ui
-                            .small_button(RichText::new("<>").font(font_id(12.0, false, false, true)))
-                            .on_hover_text("Inline Code (Ctrl+E)")
-                            .clicked()
-                            && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "`", "`")
-                        {
-                            self.mark_dirty();
-                        }
-                        if ui
-                            .small_button("Link")
-                            .on_hover_text("Insert Link (Ctrl+K)")
-                            .clicked()
-                            && apply_inline_wrap(ctx, &mut self.doc, &mut self.wysiwyg, &mut self.history, "[", "](https://)")
-                        {
-                            self.mark_dirty();
-                        }
-                    }
-
-                    // Right side: active filename + mode toggle + shortcuts
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("?")
-                            .on_hover_text("Keyboard Shortcuts (F1)")
-                            .clicked()
-                        {
-                            self.show_shortcuts = !self.show_shortcuts;
-                        }
-
-                        let mode_pill = match self.mode {
-                            EditorMode::Wysiwyg => "WYSIWYG",
-                            EditorMode::Source => "Source",
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(mode_pill)
-                                        .font(font_id(12.0, true, false, true))
-                                        .color(palette.accent),
-                                )
-                                .corner_radius(CornerRadius::same(
-                                    palette.corner_radius.min(4.0) as u8,
-                                )),
-                            )
-                            .on_hover_text("Toggle WYSIWYG / Source Mode (Ctrl+/)")
-                            .clicked()
-                        {
-                            self.toggle_mode();
-                        }
-
-                        ui.add_space(6.0);
-                        let title_text = if self.dirty {
-                            format!("● {}", self.doc_title())
-                        } else {
-                            self.doc_title()
-                        };
-                        let base_title_color = if self.dirty {
-                            palette.yellow
-                        } else {
-                            palette.fg_dim
-                        };
-                        if let Some(file_path) = self.current_file.clone() {
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(title_text)
-                                        .size(13.0)
-                                        .color(base_title_color),
-                                )
-                                .selectable(false)
-                                .sense(Sense::click()),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                let r = resp.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(r.left(), r.bottom()),
-                                        egui::pos2(r.right(), r.bottom()),
-                                    ],
-                                    Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.8)),
-                                );
-                            }
-                            let resp = resp.on_hover_text(format!(
-                                "Open in file manager\n{}",
-                                file_path.display()
-                            ));
-                            if resp.clicked() {
-                                reveal_in_file_manager(&file_path);
-                            }
-                        } else {
-                            ui.label(RichText::new(title_text).size(13.0).color(base_title_color));
-                        }
-                    });
-                });
-            });
-
-        // 2. Bottom status bar
+        // 1. Quiet Omawrite-style bottom chrome (no top bar, no harsh divider lines)
         let stats = match self.mode {
             EditorMode::Wysiwyg => self.doc.stats(),
             EditorMode::Source => {
@@ -1157,326 +1250,700 @@ impl eframe::App for VellumApp {
             }
         };
 
-        TopBottomPanel::bottom("vellum_status_bar")
-            .exact_height(26.0)
+        TopBottomPanel::bottom("vellum_bottom_bar")
+            .exact_height(34.0)
+            .show_separator_line(false)
             .frame(
                 Frame::NONE
-                    .fill(palette.bg_dark)
-                    .inner_margin(Margin::symmetric(12, 3))
-                    .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.35))),
+                    .fill(palette.bg)
+                    .inner_margin(Margin::symmetric(14, 5)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new("Local • Offline-Safe")
-                            .size(11.5)
-                            .color(palette.green.gamma_multiply(0.9)),
-                    );
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
 
-                    if self.wysiwyg.focus_mode {
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Focus Mode")
-                                .size(11.5)
-                                .color(palette.accent),
+                        // Omawrite-inspired minimal left icon strip:
+                        // Save · Open · Font (A) · Sidebar/Outline · WYSIWYG/Code · More
+                        if quiet_icon_button(
+                            ui,
+                            Icon::Save,
+                            false,
+                            self.dirty,
+                            "Save (Ctrl+S)",
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.save_current(ctx, None);
+                        }
+
+                        if quiet_icon_button(
+                            ui,
+                            Icon::Open,
+                            false,
+                            false,
+                            "Open File (Ctrl+O)",
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.request_or_run(ctx, PendingAction::OpenFileDialog);
+                        }
+
+                        let font_tip = if self.mode == EditorMode::Source {
+                            format!(
+                                "WYSIWYG typography: {} (click to cycle)",
+                                self.font_preset.label()
+                            )
+                        } else {
+                            format!(
+                                "Typography: {} (click to cycle)",
+                                self.font_preset.label()
+                            )
+                        };
+                        if quiet_icon_button(ui, Icon::Font, false, false, &font_tip, &palette)
+                            .clicked()
+                        {
+                            self.font_preset = self.font_preset.next();
+                            configure_fonts(ctx, self.font_preset);
+                            self.set_toast(format!("Font: {}", self.font_preset.label()), false);
+                        }
+
+                        // Sidebar / Outline toggle (default closed)
+                        if quiet_icon_button(
+                            ui,
+                            Icon::Sidebar,
+                            self.sidebar_open,
+                            false,
+                            if self.sidebar_open {
+                                "Hide Outline & Files (Ctrl+Shift+L)"
+                            } else {
+                                "Show Outline & Files (Ctrl+Shift+L)"
+                            },
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_open = !self.sidebar_open;
+                        }
+
+                        // WYSIWYG / Omawrite-style Code toggle (default WYSIWYG)
+                        let is_code_mode = self.mode == EditorMode::Source;
+                        if quiet_icon_button(
+                            ui,
+                            if is_code_mode {
+                                Icon::ModeWysiwyg
+                            } else {
+                                Icon::ModeCode
+                            },
+                            is_code_mode,
+                            false,
+                            if is_code_mode {
+                                "Switch to WYSIWYG Mode (Ctrl+/)"
+                            } else {
+                                "Switch to Code Mode (Ctrl+/)"
+                            },
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_mode();
+                        }
+
+                        // Compact overflow menu for all remaining Vellum actions
+                        let more_id = Id::new("vellum_more_menu");
+                        let more_resp = quiet_icon_button(
+                            ui,
+                            Icon::More,
+                            ui.memory(|m| m.is_popup_open(more_id)),
+                            false,
+                            "More actions",
+                            &palette,
                         );
-                    }
+                        if more_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(more_id));
+                        }
+                        egui::popup_above_or_below_widget(
+                            ui,
+                            more_id,
+                            &more_resp,
+                            egui::AboveOrBelow::Above,
+                            PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                if ui.button("New Document  (Ctrl+N)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.request_or_run(ctx, PendingAction::NewDocument);
+                                }
+                                if ui.button("Open Folder…  (Ctrl+Shift+O)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.open_folder_dialog(ctx);
+                                }
+                                if ui.button("Save As…  (Ctrl+Shift+S)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.save_as_async(ctx, None);
+                                }
+                                if let Some(file_path) = self.current_file.clone() {
+                                    if ui.button("Reveal in Files").clicked() {
+                                        ui.memory_mut(|m| m.close_popup());
+                                        reveal_in_file_manager(&file_path);
+                                    }
+                                }
+                                ui.separator();
+                                if self.mode == EditorMode::Wysiwyg {
+                                    if ui.button("Insert Local Image…").clicked() {
+                                        ui.memory_mut(|m| m.close_popup());
+                                        self.insert_image_dialog(ctx, None);
+                                    }
+                                }
+                                if ui.button("Find & Replace  (Ctrl+H)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.find_open = true;
+                                    self.replace_open = true;
+                                    self.find_needs_focus = true;
+                                    self.wysiwyg.search_query = self.find_query.clone();
+                                }
+                                if self.mode == EditorMode::Wysiwyg
+                                    && ui
+                                        .checkbox(&mut self.wysiwyg.focus_mode, "Focus Mode  (F8)")
+                                        .clicked()
+                                {
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                ui.separator();
+                                if ui.button("Export HTML…").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.export_html_dialog(ctx);
+                                }
+                                if ui.button("Export PDF…").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.export_pdf_dialog(ctx);
+                                }
+                                ui.separator();
+                                if ui.button("Keyboard Shortcuts  (F1)").clicked() {
+                                    ui.memory_mut(|m| m.close_popup());
+                                    self.show_shortcuts = true;
+                                }
+                            },
+                        );
 
-                    if let Some(toast) = &self.toast {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(toast.message.as_str())
-                                .size(12.0)
-                                .color(if toast.is_error {
-                                    palette.red
+                        ui.add_space(8.0);
+
+                        // Reserve right-side space for the word count so long status messages truncate cleanly.
+                        let word_label = if stats.words == 1 {
+                            "1 Word".to_string()
+                        } else {
+                            format!("{} Words", stats.words)
+                        };
+                        let avail_status_w = (ui.available_width() - 96.0).max(40.0);
+
+                        if let Some(toast) = &self.toast {
+                            let color = if toast.is_error {
+                                palette.red
+                            } else {
+                                palette.fg_dim
+                            };
+                            ui.add_sized(
+                                [avail_status_w, 20.0],
+                                egui::Label::new(
+                                    RichText::new(toast.message.as_str())
+                                        .font(font_id(11.5, false, false, true))
+                                        .color(color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(toast.message.as_str());
+                        } else {
+                            let file_label = if self.dirty {
+                                format!("● {}", self.doc_title())
+                            } else {
+                                self.doc_title()
+                            };
+                            let label_color = if self.dirty {
+                                if palette.is_dark {
+                                    palette.yellow.gamma_multiply(0.85)
                                 } else {
-                                    palette.fg_bright
-                                }),
-                        );
-                    }
+                                    palette.orange
+                                }
+                            } else {
+                                palette.fg_dim.gamma_multiply(0.8)
+                            };
+                            if let Some(file_path) = self.current_file.clone() {
+                                let resp = ui.add_sized(
+                                    [avail_status_w, 20.0],
+                                    egui::Label::new(
+                                        RichText::new(file_label)
+                                            .font(font_id(11.5, false, false, true))
+                                            .color(label_color),
+                                    )
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(Sense::click()),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp
+                                    .on_hover_text(format!(
+                                        "Reveal in Files\n{}",
+                                        file_path.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    reveal_in_file_manager(&file_path);
+                                }
+                            } else {
+                                ui.add_sized(
+                                    [avail_status_w, 20.0],
+                                    egui::Label::new(
+                                        RichText::new(file_label)
+                                            .font(font_id(11.5, false, false, true))
+                                            .color(label_color),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        }
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} words  ·  {} chars  ·  {} min read",
-                                stats.words, stats.chars, stats.reading_minutes
-                            ))
-                            .size(11.5)
-                            .color(palette.fg_dim),
-                        );
+                        // Bottom-right quiet word count (matches Omawrite's "281 Words")
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(word_label)
+                                    .font(font_id(11.5, false, false, true))
+                                    .color(palette.fg_dim),
+                            )
+                            .on_hover_text(format!(
+                                "{} chars · {} min read",
+                                stats.chars, stats.reading_minutes
+                            ));
+                        });
                     });
                 });
             });
 
-        // 3. Left Sidebar (Files & Outline)
+        // 2. Left Sidebar (Outline & Files, closed by default)
         if self.sidebar_open {
-            let outline = self.doc.outline();
+            let outline = self.active_outline();
             SidePanel::left("vellum_sidebar")
                 .resizable(true)
-                .default_width(240.0)
-                .width_range(170.0..=380.0)
+                .default_width(235.0)
+                .width_range(170.0..=360.0)
+                .show_separator_line(false)
                 .frame(
                     Frame::NONE
                         .fill(palette.bg_dark)
-                        .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.35))),
+                        .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.22))),
                 )
                 .show(ctx, |ui| {
-                    if let Some(action) = render_sidebar(
-                        ui,
-                        &mut self.sidebar_tab,
-                        &mut self.sidebar_filter,
-                        self.workspace_root.as_deref(),
-                        &self.workspace_tree,
-                        self.current_file.as_deref(),
-                        &outline,
-                        &palette,
-                    ) {
-                        match action {
-                            SidebarAction::OpenFile(p) => {
-                                self.request_or_run(PendingAction::OpenFile(p));
-                            }
-                            SidebarAction::OpenFolderDialog => {
-                                self.open_folder_dialog();
-                            }
-                            SidebarAction::NewFileInWorkspace => {
-                                self.new_file_name = "untitled.md".to_string();
-                                self.new_file_modal = true;
-                            }
-                            SidebarAction::RefreshWorkspace => {
-                                self.refresh_workspace();
-                            }
-                            SidebarAction::JumpToBlock {
-                                block_index,
-                                block_id,
-                            } => {
-                                if self.mode == EditorMode::Source {
-                                    self.toggle_mode();
+                    ui.add_enabled_ui(!modal_open, |ui| {
+                        if let Some(action) = render_sidebar(
+                            ui,
+                            &mut self.sidebar_tab,
+                            &mut self.sidebar_filter,
+                            self.workspace_root.as_deref(),
+                            &self.workspace_tree,
+                            self.current_file.as_deref(),
+                            &outline,
+                            &palette,
+                        ) {
+                            match action {
+                                SidebarAction::OpenFile(p) => {
+                                    self.request_or_run(ctx, PendingAction::OpenFile(p));
                                 }
-                                self.wysiwyg.active_block = Some(block_index);
-                                self.wysiwyg.scroll_to_block = Some(block_id);
-                                self.wysiwyg.request_focus =
-                                    Some((block_index, CursorPlacement::End));
+                                SidebarAction::OpenFolderDialog => {
+                                    self.open_folder_dialog(ctx);
+                                }
+                                SidebarAction::NewFileInWorkspace => {
+                                    Self::surrender_any_focus(ctx);
+                                    self.new_file_name = "untitled.md".to_string();
+                                    self.new_file_error = None;
+                                    self.new_file_needs_focus = true;
+                                    self.new_file_modal = true;
+                                }
+                                SidebarAction::RefreshWorkspace => {
+                                    self.refresh_workspace();
+                                }
+                                SidebarAction::JumpToBlock {
+                                    block_index,
+                                    block_id,
+                                    outline_ordinal,
+                                } => {
+                                    let (target_idx, target_id) = if self.mode == EditorMode::Source
+                                    {
+                                        self.toggle_mode();
+                                        let fresh_outline = self.doc.outline();
+                                        if let Some(entry) = fresh_outline.get(outline_ordinal) {
+                                            (entry.block_index, entry.block_id)
+                                        } else {
+                                            (0, self.doc.blocks.first().map_or(0, |b| b.id))
+                                        }
+                                    } else {
+                                        (block_index, block_id)
+                                    };
+                                    self.wysiwyg.active_block = Some(target_idx);
+                                    self.wysiwyg.scroll_to_block = Some(target_id);
+                                    self.wysiwyg.request_focus =
+                                        Some((target_idx, CursorPlacement::End));
+                                }
                             }
                         }
-                    }
+                    });
                 });
         }
 
-        // 4. Main Editor Panel
+        // 3. Main Editor Panel
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.bg))
             .show(ctx, |ui| {
-                // External disk modification warning banner
-                if self.external_change_detected {
-                    Frame::NONE
-                        .fill(palette.yellow.gamma_multiply(0.18))
-                        .inner_margin(Margin::symmetric(14, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("This file changed on disk outside Vellum.")
-                                        .color(palette.yellow)
-                                        .size(13.0),
-                                );
-                                if ui.small_button("Reload from disk").clicked() {
-                                    if let Some(p) = self.current_file.clone() {
-                                        self.load_file_now(p);
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    // External disk modification / deletion warning banner
+                    if self.external_change_detected {
+                        let warn_color = if palette.is_dark {
+                            palette.yellow
+                        } else {
+                            palette.orange
+                        };
+                        Frame::NONE
+                            .fill(warn_color.gamma_multiply(0.16))
+                            .inner_margin(Margin::symmetric(14, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let msg = if self.external_file_deleted {
+                                        "This file was deleted or moved on disk outside Vellum."
+                                    } else {
+                                        "This file changed on disk outside Vellum."
+                                    };
+                                    ui.label(RichText::new(msg).color(warn_color).size(13.0));
+                                    if !self.external_file_deleted
+                                        && ui.small_button("Reload from disk").clicked()
+                                    {
+                                        if let Some(p) = self.current_file.clone() {
+                                            self.request_or_run(ctx, PendingAction::OpenFile(p));
+                                        }
                                     }
-                                }
-                                if ui.small_button("Keep my version").clicked() {
-                                    self.external_change_detected = false;
-                                    if let Some(p) = &self.current_file {
-                                        self.last_disk_mtime = file_mtime(p);
-                                    }
-                                }
-                            });
-                        });
-                }
-
-                // Floating Find & Replace Bar
-                if self.find_open {
-                    Frame::NONE
-                        .fill(palette.bg_dark)
-                        .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.5)))
-                        .inner_margin(Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Find:").size(12.5).color(palette.fg_dim));
-                                let resp = ui.add(
-                                    TextEdit::singleline(&mut self.find_query)
-                                        .desired_width(210.0)
-                                        .hint_text("Search document…"),
-                                );
-                                if resp.changed() {
-                                    self.wysiwyg.search_query = self.find_query.clone();
-                                    self.find_match_cursor = 0;
-                                }
-                                let matches = self.find_matching_blocks();
-                                ui.label(
-                                    RichText::new(format!("{} block(s)", matches.len()))
-                                        .size(12.0)
-                                        .color(palette.fg_dim),
-                                );
-                                if ui.small_button("Prev").clicked() {
-                                    self.jump_to_match(-1);
-                                }
-                                if ui.small_button("Next").clicked() {
-                                    self.jump_to_match(1);
-                                }
-                                if ui
-                                    .small_button(if self.replace_open { "Hide Replace" } else { "Replace" })
-                                    .clicked()
-                                {
-                                    self.replace_open = !self.replace_open;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
-                                        self.find_open = false;
-                                        self.wysiwyg.search_query.clear();
+                                    if ui.small_button("Keep my version").clicked() {
+                                        self.external_change_detected = false;
+                                        self.external_file_deleted = false;
+                                        if let Some(p) = &self.current_file {
+                                            self.last_disk_mtime = file_mtime(p);
+                                        }
                                     }
                                 });
                             });
-                            if self.replace_open {
-                                ui.add_space(4.0);
+                    }
+
+                    // Floating Find & Replace Bar
+                    if self.find_open {
+                        Frame::NONE
+                            .fill(palette.bg_dark)
+                            .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.5)))
+                            .inner_margin(Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Replace:")
-                                            .size(12.5)
+                                        RichText::new("Find:").size(12.5).color(palette.fg_dim),
+                                    );
+                                    let find_id = Id::new("vellum_find_input");
+                                    let resp = ui.add(
+                                        TextEdit::singleline(&mut self.find_query)
+                                            .id(find_id)
+                                            .desired_width(210.0)
+                                            .hint_text("Search document…"),
+                                    );
+                                    if self.find_needs_focus {
+                                        resp.request_focus();
+                                        self.find_needs_focus = false;
+                                    }
+                                    if resp.changed() {
+                                        self.wysiwyg.search_query = self.find_query.clone();
+                                        self.find_match_cursor = 0;
+                                    }
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                    {
+                                        self.jump_to_match(1);
+                                        resp.request_focus();
+                                    }
+                                    let matches = self.find_matching_blocks();
+                                    let unit = if self.mode == EditorMode::Wysiwyg {
+                                        "block(s)"
+                                    } else {
+                                        "line(s)"
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{} {unit}", matches.len()))
+                                            .size(12.0)
                                             .color(palette.fg_dim),
                                     );
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.replace_text)
-                                            .desired_width(210.0)
-                                            .hint_text("Replacement text…"),
+                                    if self.mode == EditorMode::Wysiwyg {
+                                        if ui.small_button("Prev").clicked() {
+                                            self.jump_to_match(-1);
+                                        }
+                                        if ui.small_button("Next").clicked() {
+                                            self.jump_to_match(1);
+                                        }
+                                    }
+                                    if ui
+                                        .small_button(if self.replace_open {
+                                            "Hide Replace"
+                                        } else {
+                                            "Replace"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.replace_open = !self.replace_open;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                self.find_open = false;
+                                                self.wysiwyg.search_query.clear();
+                                            }
+                                        },
                                     );
-                                    if ui.small_button("Replace All").clicked() {
-                                        self.replace_all_matches();
+                                });
+                                if self.replace_open {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Replace:")
+                                                .size(12.5)
+                                                .color(palette.fg_dim),
+                                        );
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.replace_text)
+                                                .desired_width(210.0)
+                                                .hint_text("Replacement text…"),
+                                        );
+                                        if ui.small_button("Replace All").clicked() {
+                                            self.replace_all_matches();
+                                        }
+                                    });
+                                }
+                            });
+                    }
+
+                    // Editor Body
+                    match self.mode {
+                        EditorMode::Wysiwyg => {
+                            let base_dir = self.base_dir();
+                            ScrollArea::vertical()
+                                .id_salt("vellum_wysiwyg_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let res = render_wysiwyg(
+                                        ui,
+                                        &mut self.doc,
+                                        &mut self.wysiwyg,
+                                        &mut self.history,
+                                        &self.highlighter,
+                                        &mut self.images,
+                                        &palette,
+                                        base_dir.as_deref(),
+                                    );
+                                    if res.modified {
+                                        self.mark_wysiwyg_dirty();
+                                    }
+                                    for action in res.actions {
+                                        match action {
+                                            EditorAction::OpenLocalMarkdown(p) => {
+                                                self.request_or_run(
+                                                    ctx,
+                                                    PendingAction::OpenFile(p),
+                                                );
+                                            }
+                                            EditorAction::CopyToast(msg) => {
+                                                self.set_toast(msg, false);
+                                            }
+                                            EditorAction::BrowseImageForBlock(idx) => {
+                                                self.insert_image_dialog(ctx, Some(idx));
+                                            }
+                                        }
                                     }
                                 });
-                            }
-                        });
-                }
+                        }
+                        EditorMode::Source => {
+                            let avail_w = ui.available_width();
+                            let max_w = 740.0_f32;
+                            let side_pad = ((avail_w - max_w) * 0.5).max(32.0);
+                            let col_w = (avail_w - side_pad * 2.0).max(260.0);
 
-                // Editor Body
-                match self.mode {
-                    EditorMode::Wysiwyg => {
-                        let base_dir = self.base_dir();
-                        ScrollArea::vertical()
-                            .id_salt("vellum_wysiwyg_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let res = render_wysiwyg(
-                                    ui,
-                                    &mut self.doc,
-                                    &mut self.wysiwyg,
-                                    &mut self.history,
-                                    &self.highlighter,
-                                    &mut self.images,
-                                    &palette,
-                                    base_dir.as_deref(),
-                                );
-                                if res.modified {
-                                    self.mark_dirty();
-                                }
-                                for action in res.actions {
-                                    match action {
-                                        EditorAction::OpenLocalMarkdown(p) => {
-                                            self.request_or_run(PendingAction::OpenFile(p));
-                                        }
-                                        EditorAction::CopyToast(msg) => {
-                                            self.set_toast(msg, false);
-                                        }
-                                        EditorAction::BrowseImageForBlock(idx) => {
-                                            self.insert_image_dialog(Some(idx));
-                                        }
-                                    }
-                                }
-                            });
-                    }
-                    EditorMode::Source => {
-                        let avail_w = ui.available_width();
-                        let max_w = 860.0_f32;
-                        let side_pad = ((avail_w - max_w) * 0.5).max(24.0);
-                        let col_w = (avail_w - side_pad * 2.0).max(260.0);
-
-                        ScrollArea::vertical()
-                            .id_salt("vellum_source_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                Frame::NONE
-                                    .inner_margin(Margin {
-                                        left: 0,
-                                        right: 0,
-                                        top: 24,
-                                        bottom: 80,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            ui.add_space(side_pad);
-                                            let p_clone = palette.clone();
-                                            let hl = &self.highlighter;
-                                            let mut layouter =
-                                                move |ui: &Ui, s: &str, wrap_width: f32| {
-                                                    let job = hl.layout_markdown_source(
-                                                        s, 14.5, wrap_width, &p_clone,
-                                                    );
-                                                    ui.fonts(|f| f.layout_job(job))
-                                                };
-                                            let resp = ui.add(
-                                                TextEdit::multiline(&mut self.source_buffer)
-                                                    .frame(false)
-                                                    .code_editor()
-                                                    .desired_width(col_w)
-                                                    .desired_rows(36)
-                                                    .layouter(&mut layouter),
-                                            );
-                                            if resp.changed() {
-                                                self.mark_dirty();
-                                            }
-                                            ui.add_space(side_pad);
+                            ScrollArea::vertical()
+                                .id_salt("vellum_source_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    Frame::NONE
+                                        .inner_margin(Margin {
+                                            left: 0,
+                                            right: 0,
+                                            top: 44,
+                                            bottom: 96,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.add_space(side_pad);
+                                                let p_clone = palette.clone();
+                                                let hl = &self.highlighter;
+                                                let mut layouter =
+                                                    move |ui: &Ui, s: &str, wrap_width: f32| {
+                                                        let job = hl.layout_markdown_source(
+                                                            s, 15.5, wrap_width, &p_clone,
+                                                        );
+                                                        ui.fonts(|f| f.layout_job(job))
+                                                    };
+                                                let resp = ui.add(
+                                                    TextEdit::multiline(&mut self.source_buffer)
+                                                        .frame(false)
+                                                        .font(font_id(15.5, false, false, true))
+                                                        .code_editor()
+                                                        .desired_width(col_w)
+                                                        .desired_rows(36)
+                                                        .layouter(&mut layouter),
+                                                );
+                                                if resp.changed() {
+                                                    self.mark_source_dirty();
+                                                }
+                                                ui.add_space(side_pad);
+                                            });
                                         });
-                                    });
-                            });
+                                });
+                        }
                     }
-                }
+                });
             });
 
-        // 5. Modals (Unsaved changes, New File, Shortcuts)
+        // 4. Modals (Unsaved changes, New File, Shortcuts)
         self.render_modals(ctx, &palette);
     }
 }
 
 impl VellumApp {
-    fn render_modals(&mut self, ctx: &egui::Context, palette: &crate::theme::ThemePalette) {
+    fn render_modals(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if let Some(pending) = self.pending_unsaved.clone() {
-            egui::Window::new("Unsaved Changes")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            // Full-viewport translucent dimming scrim behind the dialog
+            let screen_rect = ctx.screen_rect();
+            let scrim_color = if palette.is_dark {
+                Color32::from_rgba_unmultiplied(6, 7, 14, 175)
+            } else {
+                Color32::from_rgba_unmultiplied(20, 22, 30, 110)
+            };
+            egui::Area::new(Id::new("vellum_unsaved_scrim"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Middle)
+                .interactable(true)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Save changes to \"{}\" before continuing?",
-                        self.doc_title()
-                    ));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() && self.save_current() {
-                            self.pending_unsaved = None;
-                            self.execute_pending_action(pending.clone());
-                        }
-                        if ui
-                            .button(RichText::new("Discard").color(palette.red))
-                            .clicked()
-                        {
-                            self.dirty = false;
-                            self.pending_unsaved = None;
-                            self.execute_pending_action(pending.clone());
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending_unsaved = None;
-                        }
-                    });
+                    let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                    ui.painter()
+                        .rect_filled(screen_rect, egui::CornerRadius::ZERO, scrim_color);
+                    if resp.clicked() {
+                        self.pending_unsaved = None;
+                    }
+                });
+
+            let radius = egui::CornerRadius::same(palette.corner_radius.clamp(0.0, 8.0) as u8);
+            let card_bg = if palette.is_dark {
+                blend_opaque(palette.bg, palette.bg_light, 0.55)
+            } else {
+                palette.bg
+            };
+            let btn_bg = if palette.is_dark {
+                palette.bg_dark
+            } else {
+                palette.bg_dark
+            };
+            let btn_hover = if palette.is_dark {
+                palette.bg_light
+            } else {
+                palette.selection
+            };
+
+            egui::Area::new(Id::new("vellum_unsaved_dialog"))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.85)))
+                        .corner_radius(radius)
+                        .inner_margin(Margin::same(24))
+                        .show(ui, |ui| {
+                            ui.set_width(360.0);
+                            ui.label(
+                                RichText::new("Unsaved changes")
+                                    .font(font_id(18.0, true, false, true))
+                                    .color(palette.fg_bright),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Save changes to {} first?",
+                                    self.doc_title()
+                                ))
+                                .font(font_id(14.0, false, false, true))
+                                .color(palette.fg),
+                            );
+                            ui.add_space(22.0);
+
+                            let btn_w = (360.0 - 20.0) / 3.0;
+                            let btn_h = 36.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+
+                                if omawrite_modal_button(
+                                    ui,
+                                    "C",
+                                    "ancel",
+                                    Vec2::new(btn_w, btn_h),
+                                    btn_bg,
+                                    btn_hover,
+                                    palette.fg,
+                                    Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.8)),
+                                    radius,
+                                )
+                                .clicked()
+                                {
+                                    self.pending_unsaved = None;
+                                }
+
+                                if omawrite_modal_button(
+                                    ui,
+                                    "D",
+                                    "iscard",
+                                    Vec2::new(btn_w, btn_h),
+                                    btn_bg,
+                                    btn_hover,
+                                    palette.fg,
+                                    Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.8)),
+                                    radius,
+                                )
+                                .clicked()
+                                {
+                                    self.pending_unsaved = None;
+                                    self.execute_pending_action(ctx, pending.clone());
+                                }
+
+                                let accent_fg = palette.accent_foreground();
+                                if omawrite_modal_button(
+                                    ui,
+                                    "S",
+                                    "ave",
+                                    Vec2::new(btn_w, btn_h),
+                                    palette.accent,
+                                    blend_opaque(palette.accent, Color32::WHITE, 0.12),
+                                    accent_fg,
+                                    Stroke::new(1.0_f32, palette.fg_bright.gamma_multiply(0.9)),
+                                    radius,
+                                )
+                                .clicked()
+                                {
+                                    self.pending_unsaved = None;
+                                    self.save_current(ctx, Some(pending.clone()));
+                                }
+                            });
+                        });
                 });
         }
 
@@ -1487,38 +1954,63 @@ impl VellumApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label("File name:");
+                    let input_id = Id::new("vellum_new_file_input");
                     let resp = ui.add(
-                        TextEdit::singleline(&mut self.new_file_name).desired_width(240.0),
+                        TextEdit::singleline(&mut self.new_file_name)
+                            .id(input_id)
+                            .desired_width(240.0),
                     );
+                    if self.new_file_needs_focus {
+                        resp.request_focus();
+                        self.new_file_needs_focus = false;
+                    }
+                    if resp.changed() {
+                        self.new_file_error = None;
+                    }
+                    if let Some(err) = &self.new_file_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err.as_str()).size(12.0).color(palette.red));
+                    }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() || enter {
                             if let Some(root) = self.workspace_root.clone() {
-                                let mut name = self.new_file_name.trim().to_string();
-                                if !name.is_empty() {
-                                    if !name.contains('.') {
-                                        name.push_str(".md");
+                                match validate_new_filename(&self.new_file_name) {
+                                    Err(e) => {
+                                        self.new_file_error = Some(e);
                                     }
-                                    let target = root.join(name);
-                                    let title = target
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("Untitled");
-                                    let initial = format!("# {title}\n\n");
-                                    match atomic_write(&target, &initial) {
-                                        Ok(_) => {
-                                            self.refresh_workspace();
-                                            self.load_file_now(target);
-                                            self.new_file_modal = false;
+                                    Ok(name) => {
+                                        let target = root.join(&name);
+                                        if target.exists() {
+                                            self.new_file_error =
+                                                Some(format!("\"{name}\" already exists."));
+                                        } else {
+                                            let title = target
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("Untitled");
+                                            let initial = format!("# {title}\n\n");
+                                            match atomic_write(&target, &initial) {
+                                                Ok(_) => {
+                                                    self.refresh_workspace();
+                                                    self.new_file_modal = false;
+                                                    self.new_file_error = None;
+                                                    self.request_or_run(
+                                                        ctx,
+                                                        PendingAction::OpenFile(target),
+                                                    );
+                                                }
+                                                Err(e) => self.new_file_error = Some(e),
+                                            }
                                         }
-                                        Err(e) => self.set_toast(e, true),
                                     }
                                 }
                             }
                         }
                         if ui.button("Cancel").clicked() {
                             self.new_file_modal = false;
+                            self.new_file_error = None;
                         }
                     });
                 });
@@ -1537,21 +2029,22 @@ impl VellumApp {
                         .spacing(Vec2::new(24.0, 6.0))
                         .show(ui, |ui| {
                             let rows = [
-                                ("Ctrl+/", "Toggle WYSIWYG / Source Mode"),
+                                ("Ctrl+/", "Toggle WYSIWYG / Code Mode"),
                                 ("Ctrl+S / Ctrl+Shift+S", "Atomic Save / Save As"),
                                 ("Ctrl+O / Ctrl+Shift+O", "Open File / Open Folder"),
-                                ("Ctrl+N", "New Document"),
-                                ("Ctrl+Shift+L", "Toggle Files & Outline Sidebar"),
-                                ("Ctrl+F / Ctrl+H", "Find / Replace"),
-                                ("F8", "Toggle Focus Mode"),
-                                ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
-                                ("Ctrl+B / Ctrl+I / Ctrl+E", "Bold / Italic / Inline Code"),
-                                ("Ctrl+K / Ctrl+Shift+X", "Insert Link / Strikethrough"),
-                                ("Ctrl+1..6 / Ctrl+0", "Heading 1–6 / Paragraph"),
-                                ("Ctrl+Shift+C / Ctrl+Shift+T", "Insert Code Block / Table"),
-                                ("Ctrl+Shift+Q", "Toggle Blockquote"),
-                                ("Tab / Shift+Tab", "Indent / Outdent List Item"),
-                                ("Ctrl+Enter", "Exit Code Block"),
+                                ("Ctrl+N / Ctrl+Q", "New Document / Quit"),
+                                ("Ctrl+Shift+L", "Toggle Outline & Files Sidebar"),
+                                ("Ctrl+F / Ctrl+H", "Find / Find & Replace"),
+                                ("F1 / Esc", "Shortcuts / Close Overlay"),
+                                ("F8", "Focus Mode (WYSIWYG)"),
+                                ("Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / Redo"),
+                                ("Ctrl+B / Ctrl+I / Ctrl+E", "Bold / Italic / Code (WYSIWYG)"),
+                                ("Ctrl+K / Ctrl+Shift+X", "Link / Strikethrough (WYSIWYG)"),
+                                ("Ctrl+1..6 / Ctrl+0", "Heading 1–6 / Paragraph (WYSIWYG)"),
+                                ("Ctrl+Shift+C / Ctrl+Shift+T", "Code Block / Table (WYSIWYG)"),
+                                ("Ctrl+Shift+Q", "Toggle Blockquote (WYSIWYG)"),
+                                ("Tab / Shift+Tab", "Indent List / Navigate Table Cells"),
+                                ("Shift+Enter / Ctrl+Enter", "Soft Line Break / Exit Code Block"),
                                 ("Ctrl+Click Link", "Open Link Safely"),
                             ];
                             for (key, desc) in rows {
@@ -1568,6 +2061,111 @@ impl VellumApp {
             self.show_shortcuts = open;
         }
     }
+}
+
+/// Blends two opaque RGB colors without lowering alpha (prevents translucent dark cards).
+fn blend_opaque(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Case-insensitive, UTF-8-safe replacement matching the semantics of `find_matching_blocks`.
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
+    let q_lower = needle.to_lowercase();
+    if q_lower.is_empty() || haystack.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+
+    let mut folded = String::with_capacity(haystack.len());
+    let mut orig_ranges: Vec<(usize, usize)> = Vec::new();
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            let start = folded.len();
+            folded.push(lc);
+            for _ in start..folded.len() {
+                orig_ranges.push((byte_start, byte_end));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    let mut fpos = 0usize;
+    let mut count = 0usize;
+
+    while fpos < folded.len() {
+        let Some(rel) = folded[fpos..].find(&q_lower) else {
+            break;
+        };
+        let f_start = fpos + rel;
+        let f_end = f_start + q_lower.len();
+        if f_start >= orig_ranges.len() || f_end == 0 || f_end > orig_ranges.len() {
+            break;
+        }
+        let m_start = orig_ranges[f_start].0;
+        let m_end = orig_ranges[f_end - 1].1;
+        if m_start >= pos
+            && m_end > m_start
+            && haystack.is_char_boundary(m_start)
+            && haystack.is_char_boundary(m_end)
+        {
+            out.push_str(&haystack[pos..m_start]);
+            out.push_str(replacement);
+            pos = m_end;
+            count += 1;
+        }
+        fpos = f_end;
+    }
+
+    if count == 0 {
+        return (haystack.to_string(), 0);
+    }
+    out.push_str(&haystack[pos..]);
+    (out, count)
+}
+
+/// Paints a crisp Omawrite-style rectangular modal button with an underlined access key
+/// (e.g., `C` + `ancel`, `D` + `iscard`, `S` + `ave`).
+#[allow(clippy::too_many_arguments)]
+fn omawrite_modal_button(
+    ui: &mut Ui,
+    accel: &str,
+    rest: &str,
+    size: Vec2,
+    fill: Color32,
+    hover_fill: Color32,
+    text_color: Color32,
+    stroke: Stroke,
+    radius: egui::CornerRadius,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let bg = if resp.hovered() { hover_fill } else { fill };
+    ui.painter()
+        .rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
+
+    let mut job = egui::text::LayoutJob::default();
+    let base_fmt = egui::text::TextFormat {
+        font_id: font_id(13.5, false, false, true),
+        color: text_color,
+        ..Default::default()
+    };
+    let mut accel_fmt = base_fmt.clone();
+    accel_fmt.underline = Stroke::new(1.0_f32, text_color);
+    job.append(accel, 0.0, accel_fmt);
+    job.append(rest, 0.0, base_fmt);
+
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, text_color);
+    resp
 }
 
 /// Scales non-zoom `MouseWheelUnit::Point` (touchpad) events and splits large deltas
@@ -1621,7 +2219,6 @@ mod tests {
         }];
         scale_raw_scroll_events(&mut events);
 
-        // -10.0 * 7.0 = -70.0, split into chunks each < 8.0 so egui won't smooth-lag them
         assert!(events.len() >= 10);
         let mut total = Vec2::ZERO;
         for ev in &events {
@@ -1677,5 +2274,58 @@ mod tests {
             }
             ref other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn first_run_welcome_marker_triggers_only_once() {
+        let tmp = std::env::temp_dir().join(format!("vellum_welcome_test_{}", std::process::id()));
+        let marker = tmp.join("welcomed");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(consume_first_run_marker(&marker));
+        assert!(marker.exists());
+        assert!(!consume_first_run_marker(&marker));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn case_insensitive_replace_handles_mixed_case_and_unicode() {
+        let (res, count) = replace_case_insensitive("Hello hello HELLO İẞ", "hello", "hi");
+        assert_eq!(count, 3);
+        assert_eq!(res, "hi hi hi İẞ");
+
+        let (res2, count2) = replace_case_insensitive("İẞ and İİK", "i", "X");
+        assert!(count2 >= 1);
+        assert!(!res2.is_empty());
+    }
+
+    #[test]
+    fn blend_opaque_preserves_full_alpha() {
+        let c = blend_opaque(Color32::from_rgb(20, 20, 30), Color32::from_rgb(60, 70, 90), 0.5);
+        assert_eq!(c.a(), 255);
+    }
+
+    #[test]
+    fn consume_exact_key_does_not_conflate_shift_modifiers() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+        raw.events.push(Event::Key {
+            key: Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        });
+        ctx.begin_pass(raw);
+        // Ctrl+Q must NOT match Ctrl+Shift+Q!
+        assert!(!consume_exact_key(&ctx, Modifiers::COMMAND, Key::Q));
+        assert!(consume_exact_key(
+            &ctx,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::Q
+        ));
+        let _ = ctx.end_pass();
     }
 }

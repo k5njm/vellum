@@ -1,8 +1,8 @@
 [package]
 name = "vellum"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Fast, local, memory-safe Rust WYSIWYG Markdown editor inspired by Typora"
+description = "Minimal Omarchy-styled Rust Markdown editor with full WYSIWYG and styled Markdown modes"
 license = "MIT"
 
 [dependencies]

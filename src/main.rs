@@ -11,7 +11,7 @@ mod ui;
 use crate::app::VellumApp;
 use crate::export::{export_html_file, export_pdf_file};
 use crate::highlight::CodeHighlighter;
-use crate::io::read_markdown_file;
+use crate::io::{normalized_parent, read_markdown_file};
 use crate::theme::ThemeWatcher;
 use clap::Parser;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use std::process::ExitCode;
 #[command(
     name = "vellum",
     version,
-    about = "Fast, local, memory-safe Rust WYSIWYG Markdown editor"
+    about = "Minimal Omarchy-styled Rust Markdown editor with WYSIWYG and styled Markdown modes"
 )]
 struct Cli {
     /// Optional Markdown file or workspace folder to open
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("Document");
-        let base_dir = input_path.parent();
+        let base_dir = normalized_parent(&input_path);
         let highlighter = CodeHighlighter::new();
         let theme = ThemeWatcher::new();
 
@@ -68,9 +68,14 @@ fn main() -> ExitCode {
             }
         }
         if let Some(pdf_out) = cli.export_pdf {
-            if let Err(e) =
-                export_pdf_file(&pdf_out, &content, title, base_dir, &highlighter, &theme.palette)
-            {
+            if let Err(e) = export_pdf_file(
+                &pdf_out,
+                &content,
+                title,
+                Some(base_dir.as_path()),
+                &highlighter,
+                &theme.palette,
+            ) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -79,11 +84,18 @@ fn main() -> ExitCode {
     }
 
     let options = eframe::NativeOptions {
+        // Avoid blocking on Wayland wl_surface::frame callbacks when moved to an
+        // inactive Hyprland workspace (which triggers "Application Not Responding").
+        vsync: false,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_app_id("vellum")
             .with_title("Vellum")
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_inner_size([1080.0, 760.0])
+            .with_min_inner_size([540.0, 380.0]),
         ..Default::default()
     };
 

@@ -15,7 +15,11 @@ pub enum SidebarAction {
     OpenFolderDialog,
     NewFileInWorkspace,
     RefreshWorkspace,
-    JumpToBlock { block_index: usize, block_id: u64 },
+    JumpToBlock {
+        block_index: usize,
+        block_id: u64,
+        outline_ordinal: usize,
+    },
 }
 
 pub fn render_sidebar(
@@ -155,9 +159,36 @@ pub fn render_sidebar(
                         return;
                     }
 
-                    for entry in tree {
-                        if !q.is_empty() && !entry.is_dir && !entry.name.to_lowercase().contains(&q)
-                        {
+                    // When filtering, only show directories that have at least one matching descendant.
+                    let mut visible = vec![true; tree.len()];
+                    if !q.is_empty() {
+                        for (i, entry) in tree.iter().enumerate() {
+                            if !entry.is_dir {
+                                visible[i] = entry.name.to_lowercase().contains(&q);
+                            } else {
+                                visible[i] = false;
+                            }
+                        }
+                        for i in (0..tree.len()).rev() {
+                            if tree[i].is_dir {
+                                let d = tree[i].depth;
+                                let mut has_child = false;
+                                for j in (i + 1)..tree.len() {
+                                    if tree[j].depth <= d {
+                                        break;
+                                    }
+                                    if visible[j] {
+                                        has_child = true;
+                                        break;
+                                    }
+                                }
+                                visible[i] = has_child;
+                            }
+                        }
+                    }
+
+                    for (idx, entry) in tree.iter().enumerate() {
+                        if !visible[idx] {
                             continue;
                         }
                         let is_selected = active_file.is_some_and(|p| p == entry.path);
@@ -187,7 +218,7 @@ pub fn render_sidebar(
                         }
 
                         let label_text = if entry.is_dir {
-                            format!("▸ {}", entry.name)
+                            format!("{}/", entry.name)
                         } else {
                             entry.name.clone()
                         };
@@ -198,15 +229,31 @@ pub fn render_sidebar(
                         } else {
                             palette.fg
                         };
-                        ui.painter().text(
-                            egui::pos2(rect.left() + indent, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
+                        let max_text_w = (rect.width() - indent - 6.0).max(20.0);
+                        let mut job = egui::text::LayoutJob::single_section(
                             label_text,
-                            font_id(13.0, is_selected || entry.is_dir, false, false),
-                            text_color,
+                            egui::text::TextFormat {
+                                font_id: font_id(13.0, is_selected || entry.is_dir, false, false),
+                                color: text_color,
+                                ..Default::default()
+                            },
                         );
+                        job.wrap.max_width = max_text_w;
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let elided = galley.elided;
+                        let text_pos = egui::pos2(
+                            rect.left() + indent,
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(text_pos, galley, text_color);
 
-                        if !entry.is_dir && resp.clicked() {
+                        let clicked = resp.clicked();
+                        if elided {
+                            resp.on_hover_text(&entry.name);
+                        }
+                        if !entry.is_dir && clicked {
                             action = Some(SidebarAction::OpenFile(entry.path.clone()));
                         }
                     }
@@ -237,7 +284,7 @@ pub fn render_sidebar(
                     }
 
                     let min_level = outline.iter().map(|e| e.level).min().unwrap_or(1);
-                    for entry in outline {
+                    for (ordinal, entry) in outline.iter().enumerate() {
                         let indent = ((entry.level.saturating_sub(min_level)) as f32) * 14.0 + 10.0;
                         let (rect, resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 24.0),
@@ -262,22 +309,39 @@ pub fn render_sidebar(
                         } else {
                             &entry.title
                         };
-                        ui.painter().text(
-                            egui::pos2(rect.left() + indent, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            title,
-                            font_id(
-                                if entry.level <= 2 { 13.5 } else { 12.5 },
-                                entry.level == 1,
-                                false,
-                                false,
-                            ),
-                            color,
+                        let max_text_w = (rect.width() - indent - 6.0).max(20.0);
+                        let mut job = egui::text::LayoutJob::single_section(
+                            title.to_string(),
+                            egui::text::TextFormat {
+                                font_id: font_id(
+                                    if entry.level <= 2 { 13.5 } else { 12.5 },
+                                    entry.level == 1,
+                                    false,
+                                    false,
+                                ),
+                                color,
+                                ..Default::default()
+                            },
                         );
-                        if resp.clicked() {
+                        job.wrap.max_width = max_text_w;
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let elided = galley.elided;
+                        let text_pos = egui::pos2(
+                            rect.left() + indent,
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(text_pos, galley, color);
+                        let clicked = resp.clicked();
+                        if elided {
+                            resp.on_hover_text(title);
+                        }
+                        if clicked {
                             action = Some(SidebarAction::JumpToBlock {
                                 block_index: entry.block_index,
                                 block_id: entry.block_id,
+                                outline_ordinal: ordinal,
                             });
                         }
                     }

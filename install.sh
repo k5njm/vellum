@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-cargo build --release
+cargo build --release --locked
 
 mkdir -p "$HOME/.local/bin"
 mkdir -p "$HOME/.local/share/applications"
@@ -15,6 +15,9 @@ install -m 644 assets/vellum.svg "$HOME/.local/share/icons/hicolor/scalable/apps
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$HOME/.local/share/applications" || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "$HOME/.local/share/icons/hicolor/index.theme" ]]; then
+    gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" || true
 fi
 
 echo "Installed vellum -> $HOME/.local/bin/vellum"

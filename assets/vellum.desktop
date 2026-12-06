@@ -2,12 +2,12 @@
 Type=Application
 Name=Vellum
 GenericName=Markdown Editor
-Comment=Fast, local, memory-safe Rust WYSIWYG Markdown editor
+Comment=Minimal Omarchy-styled Rust Markdown editor with WYSIWYG and styled Markdown modes
 Exec=vellum %f
 Icon=vellum
 Terminal=false
-Categories=Office;TextEditor;Utility;
+Categories=Utility;TextEditor;
 MimeType=text/markdown;text/x-markdown;
 StartupNotify=true
 StartupWMClass=vellum
-Keywords=markdown;editor;wysiwyg;typora;notes;writing;
+Keywords=markdown;editor;wysiwyg;typora;omawrite;notes;writing;

@@ -1,12 +1,12 @@
-use std::collections::hash_map::DefaultHasher;
-use std::fs::{self, OpenOptions};
-use std::hash::{Hash, Hasher};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCAN_ENTRIES: usize = 1500;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct TreeEntry {
@@ -16,38 +16,97 @@ pub struct TreeEntry {
     pub depth: usize,
 }
 
-/// Atomically writes UTF-8 content to `target` by writing to a sibling temp file,
-/// calling `sync_all()`, and renaming into place so crashes never corrupt user files.
-pub fn atomic_write(target: &Path, content: &str) -> Result<Option<SystemTime>, String> {
-    let parent = target
-        .parent()
+/// Normalizes a file's parent directory so bare relative paths like `"note.md"`
+/// resolve to `"."` instead of an empty `Path::new("")`.
+pub fn normalized_parent(path: &Path) -> PathBuf {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Validates a user-entered filename for the "New Markdown File" dialog, ensuring it is
+/// a single normal filename (no path separators, drive/root prefixes, or `..` traversal).
+pub fn validate_new_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("File name cannot be empty.".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("File name cannot contain path separators.".to_string());
+    }
+    let mut name = trimmed.to_string();
+    if !name.contains('.') {
+        name.push_str(".md");
+    }
+    let p = Path::new(&name);
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err("Invalid file name.".to_string()),
+    }
+}
+
+/// Atomically writes UTF-8 content to `target` by writing to a sibling temp file
+/// with `O_EXCL` and restrictive permissions, calling `sync_all()`, renaming into place,
+/// and syncing the parent directory. Preserves symlinks by updating the canonical target.
+pub fn atomic_write(target: &Path, content: &str) -> Result<Option<SystemTime>, String> {
+    let resolved_target: PathBuf = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+        }
+        _ => target.to_path_buf(),
+    };
+
+    let parent = normalized_parent(&resolved_target);
 
     if !parent.exists() {
-        fs::create_dir_all(parent)
+        fs::create_dir_all(&parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
 
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let existing_perms = fs::metadata(&resolved_target).ok().map(|m| m.permissions());
 
-    let file_name = target
+    let file_name = resolved_target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document.md");
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{file_name}.vellum-tmp-{pid}"));
+
+    let mut tmp_path = PathBuf::new();
+    let mut file_opt: Option<File> = None;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.vellum-tmp-{pid}-{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = existing_perms
+                .as_ref()
+                .map(|p| p.mode() & 0o7777)
+                .unwrap_or(0o600);
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_path = candidate;
+                file_opt = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed creating temp file: {e}")),
+        }
+    }
+
+    let mut f = file_opt.ok_or_else(|| "Failed to allocate unique temp file".to_string())?;
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         if let Some(perms) = existing_perms {
-            let _ = f.set_permissions(perms);
+            f.set_permissions(perms)?;
         }
         Ok(())
     })();
@@ -56,18 +115,30 @@ pub fn atomic_write(target: &Path, content: &str) -> Result<Option<SystemTime>, 
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Failed writing temp file: {e}"));
     }
+    drop(f);
 
-    if let Err(e) = fs::rename(&tmp_path, target) {
+    if let Err(e) = fs::rename(&tmp_path, &resolved_target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed atomic rename to {}: {e}", target.display()));
+        return Err(format!(
+            "Failed atomic rename to {}: {e}",
+            resolved_target.display()
+        ));
     }
 
-    Ok(file_mtime(target))
+    // Best-effort parent directory fsync for crash durability.
+    if let Ok(dir_handle) = File::open(&parent) {
+        let _ = dir_handle.sync_all();
+    }
+
+    Ok(file_mtime(&resolved_target))
 }
 
 pub fn read_markdown_file(path: &Path) -> Result<(String, Option<SystemTime>), String> {
     let meta = fs::metadata(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
     if meta.len() > 50 * 1024 * 1024 {
         return Err("File exceeds 50 MiB safety limit".to_string());
     }
@@ -84,23 +155,43 @@ pub fn file_mtime(path: &Path) -> Option<SystemTime> {
 pub fn recovery_dir() -> PathBuf {
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("vellum/recovery")
 }
 
-fn recovery_path_for(doc_path: Option<&Path>) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    match doc_path {
-        Some(p) => p.to_string_lossy().hash(&mut hasher),
-        None => "untitled".hash(&mut hasher),
+/// Stable 64-bit FNV-1a hash so recovery filenames remain deterministic across Rust releases.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    let hash = hasher.finish();
+    hash
+}
+
+fn recovery_path_for(doc_path: Option<&Path>) -> PathBuf {
+    let key = match doc_path {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => "untitled".to_string(),
+    };
+    let hash = fnv1a64(key.as_bytes());
     recovery_dir().join(format!("{hash:016x}.md"))
 }
 
-pub fn write_recovery_backup(doc_path: Option<&Path>, content: &str) {
+pub fn write_recovery_backup(doc_path: Option<&Path>, content: &str) -> Result<(), String> {
+    let dir = recovery_dir();
+    if !dir.exists() {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed creating recovery dir {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+    }
     let path = recovery_path_for(doc_path);
-    let _ = atomic_write(&path, content);
+    atomic_write(&path, content)?;
+    Ok(())
 }
 
 pub fn clear_recovery_backup(doc_path: Option<&Path>) {
@@ -225,7 +316,6 @@ pub fn reveal_in_file_manager(path: &Path) {
         if target.exists() {
             let uri = path_to_file_uri(&target);
 
-            // 1. Prefer busctl (passes URI as a raw argv item, zero string-quoting issues)
             let busctl_ok = Command::new("busctl")
                 .args([
                     "--user",
@@ -248,7 +338,6 @@ pub fn reveal_in_file_manager(path: &Path) {
                 return;
             }
 
-            // 2. Fallback to gdbus (safe because `'` and `\` are percent-encoded in `uri`)
             let gdbus_arg = format!("['{uri}']");
             let gdbus_ok = Command::new("gdbus")
                 .args([
@@ -273,14 +362,10 @@ pub fn reveal_in_file_manager(path: &Path) {
             }
         }
 
-        // 3. Universal fallback: open the parent directory in the default file manager
         let dir = if target.is_dir() {
             target
         } else {
-            target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
+            normalized_parent(&target)
         };
         let _ = Command::new("xdg-open")
             .arg(dir)
@@ -295,18 +380,77 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn atomic_write_roundtrip() {
+    fn unique_tmp(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_dir = std::env::temp_dir().join(format!("vellum-test-{nanos}"));
+        std::env::temp_dir().join(format!("vellum-io-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn atomic_write_roundtrip() {
+        let tmp_dir = unique_tmp("roundtrip");
         let file = tmp_dir.join("note.md");
         atomic_write(&file, "# Test\n\nSafe atomic write!\n").unwrap();
         let (read_back, _) = read_markdown_file(&file).unwrap();
         assert_eq!(read_back, "# Test\n\nSafe atomic write!\n");
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let tmp_dir = unique_tmp("symlink");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let real_file = tmp_dir.join("real.md");
+        let link_file = tmp_dir.join("link.md");
+        fs::write(&real_file, "before").unwrap();
+        symlink(&real_file, &link_file).unwrap();
+
+        atomic_write(&link_file, "after").unwrap();
+        assert!(fs::symlink_metadata(&link_file).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), "after");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn read_markdown_file_rejects_directories() {
+        let tmp_dir = unique_tmp("dir");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        assert!(read_markdown_file(&tmp_dir).is_err());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn validate_new_filename_blocks_traversal_and_absolute_paths() {
+        assert_eq!(validate_new_filename("notes").unwrap(), "notes.md");
+        assert_eq!(validate_new_filename("notes.md").unwrap(), "notes.md");
+        assert!(validate_new_filename("").is_err());
+        assert!(validate_new_filename("   ").is_err());
+        assert!(validate_new_filename("../escape.md").is_err());
+        assert!(validate_new_filename("sub/dir.md").is_err());
+        assert!(validate_new_filename("/etc/passwd").is_err());
+        assert!(validate_new_filename("..").is_err());
+        assert!(validate_new_filename(".").is_err());
+    }
+
+    #[test]
+    fn recovery_dir_isolated_under_vellum() {
+        let dir = recovery_dir();
+        let s = dir.to_string_lossy();
+        assert!(s.ends_with("vellum/recovery"), "got {s}");
+    }
+
+    #[test]
+    fn normalized_parent_handles_bare_relative_paths() {
+        assert_eq!(normalized_parent(Path::new("note.md")), PathBuf::from("."));
+        assert_eq!(
+            normalized_parent(Path::new("/tmp/note.md")),
+            PathBuf::from("/tmp")
+        );
     }
 
     #[test]
@@ -316,7 +460,9 @@ mod tests {
             "file:///home/nick/notes/my%20file%20%231%27s.md"
         );
         assert_eq!(
-            path_to_file_uri(Path::new("/home/nick/repos/nm1o/notes/local-llm-stack-on-omarchy.md")),
+            path_to_file_uri(Path::new(
+                "/home/nick/repos/nm1o/notes/local-llm-stack-on-omarchy.md"
+            )),
             "file:///home/nick/repos/nm1o/notes/local-llm-stack-on-omarchy.md"
         );
     }

@@ -66,6 +66,43 @@ fn table_cell_edit_id(block_id: u64, row: usize, col: usize) -> Id {
     Id::new(("vellum_table_cell_edit", block_id, row, col))
 }
 
+/// Consumes a key only when the pressed modifiers match `expected` exactly
+/// (avoiding egui's `matches_logically` behavior where `Modifiers::NONE` matches `Shift+Enter`).
+pub fn consume_exact_key(ctx: &egui::Context, expected: Modifiers, key: Key) -> bool {
+    ctx.input_mut(|i| {
+        if i.modifiers.matches_exact(expected) {
+            i.consume_key(expected, key)
+        } else {
+            false
+        }
+    })
+}
+
+/// Returns `true` when the currently focused widget is a WYSIWYG block `TextEdit`
+/// (and not Find/Replace, Sidebar Filter, Image metadata, or a modal input).
+pub fn is_wysiwyg_block_focused(
+    ctx: &egui::Context,
+    doc: &Document,
+    state: &WysiwygState,
+) -> bool {
+    let Some(idx) = state.active_block else {
+        return false;
+    };
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    let edit_id = block_edit_id(block.id);
+    if ctx.memory(|m| m.has_focus(edit_id)) {
+        return true;
+    }
+    if let Some((bid, r, c)) = state.active_table_cell {
+        if bid == block.id && ctx.memory(|m| m.has_focus(table_cell_edit_id(bid, r, c))) {
+            return true;
+        }
+    }
+    false
+}
+
 fn heading_font_size(level: u8) -> f32 {
     match level {
         1 => 30.0,
@@ -93,6 +130,10 @@ pub fn apply_inline_wrap(
     let Some(block) = doc.blocks.get(idx) else {
         return false;
     };
+    // Never wrap raw source code inside a CodeBlock with Markdown markers like `**`.
+    if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+        return false;
+    }
     let block_id = block.id;
     let edit_id = block_edit_id(block_id);
     let cursor_range = TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range());
@@ -144,7 +185,6 @@ pub fn set_active_block_heading(
     if idx >= doc.blocks.len() {
         return false;
     }
-    history.push_structural(doc, Some(idx));
     let current_text = match &doc.blocks[idx].kind {
         BlockKind::Heading { text, .. }
         | BlockKind::Paragraph { text }
@@ -152,6 +192,7 @@ pub fn set_active_block_heading(
         | BlockKind::ListItem { text, .. } => text.clone(),
         _ => return false,
     };
+    history.push_structural(doc, Some(idx));
     doc.blocks[idx].kind = if level == 0 {
         BlockKind::Paragraph { text: current_text }
     } else {
@@ -175,14 +216,15 @@ pub fn toggle_active_blockquote(
     if idx >= doc.blocks.len() {
         return false;
     }
-    history.push_structural(doc, Some(idx));
-    doc.blocks[idx].kind = match &doc.blocks[idx].kind {
+    let next_kind = match &doc.blocks[idx].kind {
         BlockKind::BlockQuote { text } => BlockKind::Paragraph { text: text.clone() },
         BlockKind::Paragraph { text }
         | BlockKind::Heading { text, .. }
         | BlockKind::ListItem { text, .. } => BlockKind::BlockQuote { text: text.clone() },
         _ => return false,
     };
+    history.push_structural(doc, Some(idx));
+    doc.blocks[idx].kind = next_kind;
     state.request_focus = Some((idx, CursorPlacement::End));
     true
 }
@@ -238,10 +280,10 @@ pub fn render_wysiwyg(
         }
     }
 
-    // Centered Typora-like document column
+    // Centered Omawrite-proportioned document column
     let avail_width = ui.available_width();
-    let max_col_width = 820.0_f32;
-    let side_pad = ((avail_width - max_col_width) * 0.5).max(28.0);
+    let max_col_width = 760.0_f32;
+    let side_pad = ((avail_width - max_col_width) * 0.5).max(32.0);
     let col_width = (avail_width - side_pad * 2.0).max(260.0);
 
     let mut deferred_delete: Option<usize> = None;
@@ -251,8 +293,8 @@ pub fn render_wysiwyg(
         .inner_margin(Margin {
             left: 0,
             right: 0,
-            top: 28,
-            bottom: 80,
+            top: 44,
+            bottom: 96,
         })
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -473,7 +515,7 @@ fn handle_active_block_keys(
             }
             return Some(true);
         }
-        let plain_tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+        let plain_tab = consume_exact_key(ctx, Modifiers::NONE, Key::Tab);
         if plain_tab {
             history.push_structural(doc, Some(idx));
             if let BlockKind::ListItem { indent, .. } = &mut doc.blocks[idx].kind {
@@ -483,8 +525,8 @@ fn handle_active_block_keys(
         }
     }
 
-    // 2. Plain Enter (without Shift) -> split block / continue list / trigger Enter transform
-    let plain_enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    // 2. Plain Enter (strictly without Shift/Alt/Cmd) -> split block / continue list / transform
+    let plain_enter = consume_exact_key(ctx, Modifiers::NONE, Key::Enter);
     if plain_enter {
         history.push_structural(doc, Some(idx));
 
@@ -562,8 +604,21 @@ fn handle_active_block_keys(
 
     // 3. Backspace at index 0 -> unwrap formatted block to Paragraph, or merge with previous block
     if !has_selection && c_start == 0 {
-        let backspace = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
-        if backspace {
+        let can_unwrap_or_merge = match &doc.blocks[idx].kind {
+            BlockKind::Heading { .. }
+            | BlockKind::ListItem { .. }
+            | BlockKind::BlockQuote { .. } => true,
+            BlockKind::Paragraph { .. } if idx > 0 => matches!(
+                doc.blocks[idx - 1].kind,
+                BlockKind::Paragraph { .. }
+                    | BlockKind::Heading { .. }
+                    | BlockKind::ListItem { .. }
+                    | BlockKind::BlockQuote { .. }
+                    | BlockKind::ThematicBreak
+            ),
+            _ => false,
+        };
+        if can_unwrap_or_merge && consume_exact_key(ctx, Modifiers::NONE, Key::Backspace) {
             history.push_structural(doc, Some(idx));
             match &doc.blocks[idx].kind {
                 BlockKind::Heading { text, .. }
@@ -603,24 +658,22 @@ fn handle_active_block_keys(
         }
     }
 
-    // 4. ArrowUp at start of block -> jump to previous block
+    // 4. Plain ArrowUp at start of block -> jump to previous block (Shift+Arrow extends selection)
     if !has_selection && c_start == 0 && idx > 0 {
-        let up = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
-        if up {
+        if consume_exact_key(ctx, Modifiers::NONE, Key::ArrowUp) {
             state.active_block = Some(idx - 1);
             state.request_focus = Some((idx - 1, CursorPlacement::End));
             return Some(false);
         }
     }
 
-    // 5. ArrowDown at end of block -> jump to next block
+    // 5. Plain ArrowDown at end of block -> jump to next block
     let text_char_len = doc.blocks[idx]
         .text_mut()
         .map(|s| s.chars().count())
         .unwrap_or(0);
     if !has_selection && c_end >= text_char_len && idx + 1 < doc.blocks.len() {
-        let down = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
-        if down {
+        if consume_exact_key(ctx, Modifiers::NONE, Key::ArrowDown) {
             state.active_block = Some(idx + 1);
             state.request_focus = Some((idx + 1, CursorPlacement::Start));
             return Some(false);
@@ -690,11 +743,12 @@ fn render_single_block(
                         TextEdit::multiline(text)
                             .id(edit_id)
                             .frame(false)
+                            .font(font_id(size, true, false, false))
                             .desired_rows(1)
                             .desired_width(col_width - 28.0)
                             .hint_text(
                                 RichText::new(format!("Heading {lvl}"))
-                                    .size(size)
+                                    .font(font_id(size, true, false, false))
                                     .color(palette.fg_dim.gamma_multiply(0.5)),
                             )
                             .layouter(&mut layouter),
@@ -782,11 +836,12 @@ fn render_single_block(
                     TextEdit::multiline(text)
                         .id(edit_id)
                         .frame(false)
+                        .font(font_id(size, false, false, false))
                         .desired_rows(1)
                         .desired_width(col_width)
                         .hint_text(
                             RichText::new(hint)
-                                .size(size)
+                                .font(font_id(size, false, false, false))
                                 .color(palette.fg_dim.gamma_multiply(0.5)),
                         )
                         .layouter(&mut layouter),
@@ -819,7 +874,15 @@ fn render_single_block(
                         &state.search_query,
                     )
                 };
-                let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
+                let resp = if text.is_empty() {
+                    let (_, r) = ui.allocate_exact_size(
+                        Vec2::new(col_width, size * 1.4),
+                        Sense::click(),
+                    );
+                    r
+                } else {
+                    ui.add(egui::Label::new(job).wrap().sense(Sense::click()))
+                };
                 let link_url = first_link_url(text);
                 if resp.hovered() {
                     if ui.input(|i| i.modifiers.command) && link_url.is_some() {
@@ -886,6 +949,7 @@ fn render_single_block(
                             TextEdit::multiline(text)
                                 .id(edit_id)
                                 .frame(false)
+                                .font(font_id(size, false, true, false))
                                 .desired_rows(1)
                                 .desired_width(col_width - 30.0)
                                 .layouter(&mut layouter),
@@ -906,7 +970,15 @@ fn render_single_block(
                             palette,
                             &state.search_query,
                         );
-                        let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
+                        let resp = if text.is_empty() {
+                            let (_, r) = ui.allocate_exact_size(
+                                Vec2::new((col_width - 30.0).max(160.0), size * 1.4),
+                                Sense::click(),
+                            );
+                            r
+                        } else {
+                            ui.add(egui::Label::new(job).wrap().sense(Sense::click()))
+                        };
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::Text);
                         }
@@ -982,13 +1054,14 @@ fn render_single_block(
                             );
                             // Checkmark
                             let c = box_rect.center();
+                            let check_col = palette.accent_foreground();
                             ui.painter().line_segment(
                                 [c + Vec2::new(-4.0, 0.0), c + Vec2::new(-1.0, 3.0)],
-                                Stroke::new(2.0_f32, palette.bg_darker),
+                                Stroke::new(2.0_f32, check_col),
                             );
                             ui.painter().line_segment(
                                 [c + Vec2::new(-1.0, 3.0), c + Vec2::new(4.5, -3.5)],
-                                Stroke::new(2.0_f32, palette.bg_darker),
+                                Stroke::new(2.0_f32, check_col),
                             );
                         } else {
                             ui.painter().rect_stroke(
@@ -1034,6 +1107,7 @@ fn render_single_block(
                         TextEdit::multiline(text)
                             .id(edit_id)
                             .frame(false)
+                            .font(font_id(size, false, false, false))
                             .desired_rows(1)
                             .desired_width(inner_w)
                             .layouter(&mut layouter),
@@ -1054,7 +1128,15 @@ fn render_single_block(
                         palette,
                         &state.search_query,
                     );
-                    let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
+                    let resp = if text.is_empty() {
+                        let (_, r) = ui.allocate_exact_size(
+                            Vec2::new(inner_w, size * 1.4),
+                            Sense::click(),
+                        );
+                        r
+                    } else {
+                        ui.add(egui::Label::new(job).wrap().sense(Sense::click()))
+                    };
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::Text);
                     }
@@ -1204,13 +1286,10 @@ fn render_single_block(
                     if bid == block_id {
                         let cell_id = table_cell_edit_id(block_id, r, c);
                         if ui.ctx().memory(|m| m.has_focus(cell_id)) {
-                            if ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                            if consume_exact_key(ui.ctx(), Modifiers::NONE, Key::Escape) {
                                 ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
                                 state.active_table_cell = None;
-                            } else if ui
-                                .ctx()
-                                .input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
-                            {
+                            } else if consume_exact_key(ui.ctx(), Modifiers::SHIFT, Key::Tab) {
                                 let flat = r * cols + c;
                                 if flat > 0 {
                                     let prev = flat - 1;
@@ -1218,10 +1297,7 @@ fn render_single_block(
                                     state.active_table_cell = Some(next_cell);
                                     state.request_table_cell_focus = Some(next_cell);
                                 }
-                            } else if ui
-                                .ctx()
-                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-                            {
+                            } else if consume_exact_key(ui.ctx(), Modifiers::NONE, Key::Tab) {
                                 let flat = r * cols + c + 1;
                                 if flat < total_rows * cols {
                                     let next_cell = (block_id, flat / cols, flat % cols);
@@ -1235,10 +1311,7 @@ fn render_single_block(
                                     state.request_table_cell_focus = Some(next_cell);
                                     changed = true;
                                 }
-                            } else if ui
-                                .ctx()
-                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-                            {
+                            } else if consume_exact_key(ui.ctx(), Modifiers::NONE, Key::Enter) {
                                 if r + 1 < total_rows {
                                     let next_cell = (block_id, r + 1, c);
                                     state.active_table_cell = Some(next_cell);
@@ -1334,7 +1407,7 @@ fn render_single_block(
                                 let cell_id = table_cell_edit_id(block_id, row_idx, c);
                                 let p_clone = palette.clone();
                                 let mut layouter = move |ui: &Ui, s: &str, wrap_width: f32| {
-                                    let mut job = layout_inline_editing(
+                                    let job = layout_inline_editing(
                                         s,
                                         font_size,
                                         is_header,
@@ -1343,13 +1416,14 @@ fn render_single_block(
                                         wrap_width,
                                         &p_clone,
                                     );
-                                    job.halign = align;
                                     ui.fonts(|f| f.layout_job(job))
                                 };
                                 let resp = child_ui.add(
                                     TextEdit::multiline(cell_text)
                                         .id(cell_id)
                                         .frame(false)
+                                        .font(font_id(font_size, is_header, false, false))
+                                        .horizontal_align(align)
                                         .desired_rows(1)
                                         .desired_width(inner_w)
                                         .layouter(&mut layouter),
@@ -1526,7 +1600,7 @@ fn render_single_block(
                         table_rect,
                         radius,
                         Stroke::new(1.0_f32, border_color),
-                        StrokeKind::Outside,
+                        StrokeKind::Inside,
                     );
                 });
             };
@@ -1634,41 +1708,83 @@ fn render_single_block(
                             });
                         }
                         ImageLoadState::RemoteBlocked(url) => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("Remote image blocked (offline privacy mode):")
-                                        .color(palette.yellow)
-                                        .size(13.0),
-                                );
-                                ui.label(
-                                    RichText::new(url.as_str())
-                                        .font(font_id(12.5, false, false, true))
-                                        .color(palette.fg_dim),
-                                );
-                            });
+                            let warn_col = if palette.is_dark {
+                                palette.yellow
+                            } else {
+                                palette.orange
+                            };
+                            let resp = ui
+                                .horizontal_wrapped(|ui| {
+                                    let r1 = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Remote image blocked (offline privacy mode):",
+                                            )
+                                            .color(warn_col)
+                                            .size(13.0),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    let r2 = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(url.as_str())
+                                                .font(font_id(12.5, false, false, true))
+                                                .color(palette.fg_dim),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    r1.union(r2)
+                                })
+                                .inner;
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                state.active_block = Some(idx);
+                                state.editing_image_block = if editing_meta {
+                                    None
+                                } else {
+                                    Some(block_id)
+                                };
+                            }
                         }
                         ImageLoadState::Error(msg) => {
-                            ui.label(
-                                RichText::new(msg.as_str())
-                                    .color(palette.red)
-                                    .size(13.0),
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg.as_str())
+                                        .color(palette.red)
+                                        .size(13.0),
+                                )
+                                .wrap()
+                                .sense(Sense::click()),
                             );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                state.active_block = Some(idx);
+                                state.editing_image_block = if editing_meta {
+                                    None
+                                } else {
+                                    Some(block_id)
+                                };
+                            }
                         }
                     }
 
                     if editing_meta || is_active {
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Alt:").size(12.0).color(palette.fg_dim));
                             if ui
-                                .add(TextEdit::singleline(alt).desired_width(140.0))
+                                .add(TextEdit::singleline(alt).desired_width(130.0))
                                 .changed()
                             {
                                 changed = true;
                             }
                             ui.label(RichText::new("Path:").size(12.0).color(palette.fg_dim));
                             if ui
-                                .add(TextEdit::singleline(path).desired_width(220.0))
+                                .add(TextEdit::singleline(path).desired_width(200.0))
                                 .changed()
                             {
                                 changed = true;
