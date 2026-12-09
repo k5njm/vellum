@@ -35,6 +35,7 @@ pub struct WysiwygState {
     pub scroll_to_block: Option<u64>,
     pub editing_image_block: Option<u64>,
     pub focus_mode: bool,
+    pub all_selected: bool,
     pub search_query: String,
 }
 
@@ -48,6 +49,7 @@ impl Default for WysiwygState {
             scroll_to_block: None,
             editing_image_block: None,
             focus_mode: false,
+            all_selected: false,
             search_query: String::new(),
         }
     }
@@ -268,14 +270,21 @@ pub fn render_wysiwyg(
         }
     }
 
+    // If a widget regained focus, clear whole-document selection so normal per-block editing resumes.
+    if state.all_selected && ui.ctx().memory(|m| m.focused()).is_some() {
+        state.all_selected = false;
+    }
+
     // Intercept structural keyboard events for the currently active text block BEFORE rendering TextEdit
     // so Enter / Backspace / Tab / Up / Down feel seamless like Typora.
-    if let Some(idx) = state.active_block {
-        if let Some(handled) =
-            handle_active_block_keys(ui.ctx(), doc, state, history, idx)
-        {
-            if handled {
-                modified = true;
+    if !state.all_selected {
+        if let Some(idx) = state.active_block {
+            if let Some(handled) =
+                handle_active_block_keys(ui.ctx(), doc, state, history, idx)
+            {
+                if handled {
+                    modified = true;
+                }
             }
         }
     }
@@ -300,7 +309,7 @@ pub fn render_wysiwyg(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(side_pad);
-                ui.vertical(|ui| {
+                let col_resp = ui.vertical(|ui| {
                     ui.set_width(col_width);
 
                     let total_blocks = doc.blocks.len();
@@ -393,6 +402,18 @@ pub fn render_wysiwyg(
                             }
                         });
 
+                        if state.all_selected {
+                            let sel_rect = block_resp.response.rect.expand2(Vec2::new(6.0, 2.0));
+                            let tint = Color32::from_rgba_unmultiplied(
+                                palette.accent.r(),
+                                palette.accent.g(),
+                                palette.accent.b(),
+                                if palette.is_dark { 52 } else { 42 },
+                            );
+                            ui.painter()
+                                .rect_filled(sel_rect, CornerRadius::same(4), tint);
+                        }
+
                         if state.scroll_to_block == Some(block_id) {
                             block_resp.response.scroll_to_me(Some(Align::TOP));
                             state.scroll_to_block = None;
@@ -410,6 +431,7 @@ pub fn render_wysiwyg(
                         ui.allocate_exact_size(Vec2::new(col_width, tail_height), Sense::click());
                     let _ = tail_rect;
                     if tail_resp.clicked() {
+                        state.all_selected = false;
                         state.active_table_cell = None;
                         let last_idx = doc.blocks.len() - 1;
                         if matches!(doc.blocks[last_idx].kind, BlockKind::Paragraph { .. }) {
@@ -425,6 +447,21 @@ pub fn render_wysiwyg(
                         }
                     }
                 });
+                if state.all_selected {
+                    let clicked_in_col = ui.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| col_resp.response.rect.contains(p))
+                    });
+                    if clicked_in_col
+                        || state.request_focus.is_some()
+                        || state.request_table_cell_focus.is_some()
+                        || ui.ctx().memory(|m| m.focused()).is_some()
+                    {
+                        state.all_selected = false;
+                    }
+                }
                 ui.add_space(side_pad);
             });
         });

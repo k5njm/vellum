@@ -343,6 +343,7 @@ impl VellumApp {
     }
 
     fn toggle_mode(&mut self) {
+        self.wysiwyg.all_selected = false;
         match self.mode {
             EditorMode::Wysiwyg => {
                 if self.wysiwyg_dirty_since_sync {
@@ -436,6 +437,7 @@ impl VellumApp {
                 self.history.clear();
                 self.images.clear();
                 self.wysiwyg.active_block = Some(0);
+                self.wysiwyg.all_selected = false;
                 self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
             }
             PendingAction::OpenFile(path) => {
@@ -520,6 +522,7 @@ impl VellumApp {
                     self.wysiwyg.active_block = Some(active.min(max_block));
                 }
                 self.wysiwyg.active_table_cell = None;
+                self.wysiwyg.all_selected = false;
                 self.set_toast(format!("Reloaded {}", self.doc_title()), false);
             }
             // On transient read errors (e.g. non-atomic writer mid-flush), keep last_disk_sig
@@ -546,6 +549,7 @@ impl VellumApp {
                 self.images.clear();
                 self.wysiwyg.active_block = Some(0);
                 self.wysiwyg.active_table_cell = None;
+                self.wysiwyg.all_selected = false;
                 if self.workspace_root.is_none() {
                     let parent = normalized_parent(&path);
                     if parent.is_dir() {
@@ -861,12 +865,14 @@ impl VellumApp {
         }
 
         if consume_exact_key(ctx, cmd, Key::F) {
+            self.wysiwyg.all_selected = false;
             self.find_open = true;
             self.replace_open = false;
             self.find_needs_focus = true;
             self.wysiwyg.search_query = self.find_query.clone();
         }
         if consume_exact_key(ctx, cmd, Key::H) {
+            self.wysiwyg.all_selected = false;
             self.find_open = true;
             self.replace_open = true;
             self.find_needs_focus = true;
@@ -880,8 +886,9 @@ impl VellumApp {
             self.show_shortcuts = !self.show_shortcuts;
         }
 
-        // Only consume Escape when an overlay/bar is actually open (never block table cell exit or popups).
-        if (self.show_shortcuts || self.find_open)
+        // Only consume Escape when an overlay/bar or whole-document selection is active
+        // (never block table cell exit or popups).
+        if (self.show_shortcuts || self.find_open || self.wysiwyg.all_selected)
             && consume_exact_key(ctx, Modifiers::NONE, Key::Escape)
         {
             if self.show_shortcuts {
@@ -889,18 +896,46 @@ impl VellumApp {
             } else if self.find_open {
                 self.find_open = false;
                 self.wysiwyg.search_query.clear();
+            } else if self.wysiwyg.all_selected {
+                self.wysiwyg.all_selected = false;
+                let idx = self
+                    .wysiwyg
+                    .active_block
+                    .unwrap_or(0)
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                self.wysiwyg.active_block = Some(idx);
+                self.wysiwyg.request_focus = Some((idx, CursorPlacement::End));
             }
         }
 
         // WYSIWYG-specific shortcuts: only fire when Shortcuts modal is closed and no utility
         // input (Find, Replace, Sidebar Filter, Image Alt/Path) holds keyboard focus.
         let any_focused = ctx.memory(|m| m.focused()).is_some();
+        if self.wysiwyg.all_selected && (any_focused || self.mode != EditorMode::Wysiwyg || self.show_shortcuts) {
+            self.wysiwyg.all_selected = false;
+        }
         let wysiwyg_edit_eligible = self.mode == EditorMode::Wysiwyg
             && !self.show_shortcuts
             && (!any_focused || is_wysiwyg_block_focused(ctx, &self.doc, &self.wysiwyg));
 
         if wysiwyg_edit_eligible {
+            // Ctrl/Cmd+A selects the entire document in WYSIWYG mode (matching Code mode muscle memory).
+            // Fall through so a fast same-frame Cmd+A -> Cmd+C immediately copies the whole document.
+            if consume_exact_key(ctx, cmd, Key::A) {
+                self.wysiwyg.all_selected = true;
+                self.wysiwyg.request_focus = None;
+                self.wysiwyg.request_table_cell_focus = None;
+                Self::surrender_any_focus(ctx);
+            }
+
+            if self.wysiwyg.all_selected {
+                if self.handle_whole_doc_selection_events(ctx) {
+                    return;
+                }
+            }
+
             if consume_exact_key(ctx, cmd_shift, Key::Q) {
+                self.wysiwyg.all_selected = false;
                 if toggle_active_blockquote(&mut self.doc, &mut self.wysiwyg, &mut self.history) {
                     self.mark_wysiwyg_dirty();
                 }
@@ -908,6 +943,7 @@ impl VellumApp {
             }
 
             if consume_exact_key(ctx, cmd_shift, Key::Z) || consume_exact_key(ctx, cmd, Key::Y) {
+                self.wysiwyg.all_selected = false;
                 if let Some(snap) = self.history.redo(&self.doc, self.wysiwyg.active_block) {
                     self.doc = snap.doc;
                     self.wysiwyg.active_block = snap.active_block;
@@ -917,6 +953,7 @@ impl VellumApp {
                     self.mark_wysiwyg_dirty();
                 }
             } else if consume_exact_key(ctx, cmd, Key::Z) {
+                self.wysiwyg.all_selected = false;
                 if let Some(snap) = self.history.undo(&self.doc, self.wysiwyg.active_block) {
                     self.doc = snap.doc;
                     self.wysiwyg.active_block = snap.active_block;
@@ -1040,6 +1077,115 @@ impl VellumApp {
         if consume_exact_key(ctx, cmd, Key::Q) {
             self.request_or_run(ctx, PendingAction::CloseApp);
         }
+    }
+
+    /// Handles clipboard, deletion, navigation, and replacement input while the entire
+    /// WYSIWYG document is selected via `Ctrl/Cmd+A`. Returns `true` when an event was handled.
+    fn handle_whole_doc_selection_events(&mut self, ctx: &egui::Context) -> bool {
+        let mut copy_requested = false;
+        let mut cut_requested = false;
+        let mut pasted_text: Option<String> = None;
+        let mut typed_text = String::new();
+
+        ctx.input_mut(|i| {
+            let no_cmd = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+            let mut kept = Vec::with_capacity(i.events.len());
+            for ev in i.events.drain(..) {
+                match ev {
+                    Event::Copy => copy_requested = true,
+                    Event::Cut => cut_requested = true,
+                    Event::Paste(s) => pasted_text = Some(s),
+                    Event::Text(s) if no_cmd && !s.is_empty() && !s.chars().all(char::is_control) => {
+                        typed_text.push_str(&s);
+                    }
+                    other => kept.push(other),
+                }
+            }
+            i.events = kept;
+        });
+
+        if copy_requested {
+            ctx.copy_text(self.current_markdown());
+            self.set_toast("Copied entire document", false);
+            return true;
+        }
+
+        if cut_requested {
+            ctx.copy_text(self.current_markdown());
+            self.history
+                .push_structural(&self.doc, self.wysiwyg.active_block);
+            self.doc = Document::default();
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(0);
+            self.wysiwyg.active_table_cell = None;
+            self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
+            self.mark_wysiwyg_dirty();
+            self.set_toast("Cut entire document", false);
+            return true;
+        }
+
+        if let Some(pasted) = pasted_text {
+            self.history
+                .push_structural(&self.doc, self.wysiwyg.active_block);
+            self.doc = Document::from_markdown(&pasted);
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(0);
+            self.wysiwyg.active_table_cell = None;
+            self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
+            self.mark_wysiwyg_dirty();
+            return true;
+        }
+
+        if consume_exact_key(ctx, Modifiers::NONE, Key::Backspace)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::Delete)
+        {
+            self.history
+                .push_structural(&self.doc, self.wysiwyg.active_block);
+            self.doc = Document::default();
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(0);
+            self.wysiwyg.active_table_cell = None;
+            self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
+            self.mark_wysiwyg_dirty();
+            return true;
+        }
+
+        if !typed_text.is_empty() {
+            self.history
+                .push_structural(&self.doc, self.wysiwyg.active_block);
+            self.doc = Document {
+                blocks: vec![Block::paragraph(typed_text)],
+            };
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(0);
+            self.wysiwyg.active_table_cell = None;
+            self.wysiwyg.request_focus = Some((0, CursorPlacement::End));
+            self.mark_wysiwyg_dirty();
+            return true;
+        }
+
+        if consume_exact_key(ctx, Modifiers::NONE, Key::ArrowUp)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::ArrowLeft)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::Home)
+        {
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(0);
+            self.wysiwyg.request_focus = Some((0, CursorPlacement::Start));
+            return true;
+        }
+
+        if consume_exact_key(ctx, Modifiers::NONE, Key::ArrowDown)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::ArrowRight)
+            || consume_exact_key(ctx, Modifiers::NONE, Key::End)
+        {
+            let last = self.doc.blocks.len().saturating_sub(1);
+            self.wysiwyg.all_selected = false;
+            self.wysiwyg.active_block = Some(last);
+            self.wysiwyg.request_focus = Some((last, CursorPlacement::End));
+            return true;
+        }
+
+        false
     }
 
     fn find_matching_blocks(&self) -> Vec<usize> {
@@ -1686,6 +1832,7 @@ impl eframe::App for VellumApp {
                                     } else {
                                         (block_index, block_id)
                                     };
+                                    self.wysiwyg.all_selected = false;
                                     self.wysiwyg.active_block = Some(target_idx);
                                     self.wysiwyg.scroll_to_block = Some(target_id);
                                     self.wysiwyg.request_focus =
@@ -2136,6 +2283,7 @@ impl VellumApp {
                         .show(ui, |ui| {
                             let rows = [
                                 ("Ctrl+/", "Toggle WYSIWYG / Code Mode"),
+                                ("Ctrl+A", "Select Entire Document (WYSIWYG)"),
                                 ("Ctrl+S / Ctrl+Shift+S", "Atomic Save / Save As"),
                                 ("Ctrl+O / Ctrl+Shift+O", "Open File / Open Folder"),
                                 ("Ctrl+N / Ctrl+Q", "New Document / Quit"),
@@ -2462,6 +2610,208 @@ mod tests {
             Modifiers::COMMAND | Modifiers::SHIFT,
             Key::Q
         ));
+        let _ = ctx.end_pass();
+    }
+
+    fn make_test_app(markdown: &str) -> VellumApp {
+        VellumApp {
+            doc: Document::from_markdown(markdown),
+            source_buffer: markdown.to_string(),
+            mode: EditorMode::Wysiwyg,
+            wysiwyg: WysiwygState::default(),
+            history: UndoHistory::new(),
+            wysiwyg_dirty_since_sync: false,
+            source_dirty_since_sync: false,
+            cached_source_outline: (0, 0, Vec::new()),
+            current_file: None,
+            last_disk_sig: None,
+            file_watcher: None,
+            external_change_detected: false,
+            external_file_deleted: false,
+            last_mtime_check: Instant::now(),
+            dirty: false,
+            last_recovery_write: Instant::now(),
+            recovery_dirty: false,
+            was_focused: true,
+            workspace_root: None,
+            workspace_tree: Vec::new(),
+            sidebar_open: false,
+            sidebar_tab: SidebarTab::Outline,
+            sidebar_filter: String::new(),
+            find_open: false,
+            replace_open: false,
+            find_needs_focus: false,
+            find_query: String::new(),
+            replace_text: String::new(),
+            find_match_cursor: 0,
+            show_shortcuts: false,
+            new_file_modal: false,
+            new_file_needs_focus: false,
+            new_file_name: String::new(),
+            new_file_error: None,
+            pending_unsaved: None,
+            allow_close_now: false,
+            bg_rx: None,
+            dialog_rx: None,
+            toast: None,
+            last_window_title: String::new(),
+            font_preset: FontPreset::Sans,
+            theme_watcher: ThemeWatcher::new(),
+            highlighter: CodeHighlighter::new(),
+            images: LocalImageCache::default(),
+        }
+    }
+
+    fn copied_texts(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wysiwyg_ctrl_a_then_copy_copies_entire_document() {
+        let md = "# Heading One\n\nFirst paragraph.\n\n## Section Two\n\nSecond paragraph.\n";
+        let mut app = make_test_app(md);
+        let ctx = egui::Context::default();
+
+        // Simulate focus inside the first block's TextEdit before pressing Ctrl+A.
+        let first_block_id = app.doc.blocks[0].id;
+        let first_edit_id = Id::new(("vellum_block_edit", first_block_id));
+
+        // Frame 1: Ctrl+A selects the whole document and surrenders single-block focus.
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = Modifiers::COMMAND;
+        raw.events.push(Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(raw);
+        ctx.memory_mut(|m| m.request_focus(first_edit_id));
+        assert!(ctx.memory(|m| m.has_focus(first_edit_id)));
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+        assert!(app.wysiwyg.all_selected);
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Frame 2: Ctrl+C (Event::Copy) copies the entire Markdown document.
+        let mut raw_copy = egui::RawInput::default();
+        raw_copy.events.push(Event::Copy);
+        ctx.begin_pass(raw_copy);
+        app.handle_global_shortcuts(&ctx);
+        let out = ctx.end_pass();
+
+        assert_eq!(copied_texts(&out), vec![md.to_string()]);
+        assert!(app.wysiwyg.all_selected);
+    }
+
+    #[test]
+    fn wysiwyg_same_frame_ctrl_a_and_copy_copies_entire_document() {
+        let md = "# Alpha\n\nBeta\n";
+        let mut app = make_test_app(md);
+        let ctx = egui::Context::default();
+
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = Modifiers::COMMAND;
+        raw.events.push(Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        raw.events.push(Event::Copy);
+        ctx.begin_pass(raw);
+        app.handle_global_shortcuts(&ctx);
+        let out = ctx.end_pass();
+
+        assert_eq!(copied_texts(&out), vec![md.to_string()]);
+    }
+
+    #[test]
+    fn wysiwyg_ctrl_a_backspace_and_undo_round_trips_document() {
+        let md = "# Title\n\nBody paragraph.\n";
+        let mut app = make_test_app(md);
+        let ctx = egui::Context::default();
+
+        // Select all + Backspace
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = Modifiers::COMMAND;
+        raw.events.push(Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(raw);
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+
+        let mut raw_bs = egui::RawInput::default();
+        raw_bs.events.push(Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        ctx.begin_pass(raw_bs);
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+
+        assert!(!app.wysiwyg.all_selected);
+        assert_eq!(app.doc.blocks.len(), 1);
+        assert_eq!(app.doc.to_markdown().trim(), "");
+
+        // Ctrl+Z restores all blocks
+        let mut raw_undo = egui::RawInput::default();
+        raw_undo.modifiers = Modifiers::COMMAND;
+        raw_undo.events.push(Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(raw_undo);
+        app.handle_global_shortcuts(&ctx);
+        let _ = ctx.end_pass();
+
+        assert_eq!(app.doc.blocks.len(), 2);
+        assert!(app.doc.to_markdown().contains("# Title"));
+        assert!(app.doc.to_markdown().contains("Body paragraph."));
+    }
+
+    #[test]
+    fn wysiwyg_ctrl_a_does_not_steal_focus_from_utility_inputs() {
+        let mut app = make_test_app("# One\n\nTwo\n");
+        let ctx = egui::Context::default();
+
+        let find_id = Id::new("vellum_find_input");
+
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = Modifiers::COMMAND;
+        raw.events.push(Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        });
+        ctx.begin_pass(raw);
+        ctx.memory_mut(|m| m.request_focus(find_id));
+        app.handle_global_shortcuts(&ctx);
+        assert!(!app.wysiwyg.all_selected);
+        assert!(ctx.memory(|m| m.has_focus(find_id)));
         let _ = ctx.end_pass();
     }
 }
